@@ -6,7 +6,7 @@ Unofficial community compatibility mod for NVIDIA GeForce GT 750M (GK107/Kepler,
 
 ## Install and launch (no duplicated game)
 
-1. Install the matching Steam game, .NET 11 SDK and Vulkan SDK (including spirv-as, spirv-opt and spirv-val). Open Steam and let all s&box updates finish. Close the game, editor and recording overlays.
+1. Install the matching Steam game, .NET 11 SDK *https://dotnet.microsoft.com/en-us/download/dotnet/thank-you/sdk-11.0.101-windows-x64-installer* and Vulkan SDK *https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe* (including spirv-as, spirv-opt and spirv-val). Open Steam and let all s&box updates finish. Close the game, editor and recording overlays.
 2. Extract this entire repository/release ZIP to a writable folder **outside the game installation**. Do not extract into bin.
 3. Double-click **CHECK_GAME_VERSION.cmd** and choose your actual Steam installation. A typical path is `D:\SteamLibrary\steamapps\common\sbox`. Steam > Manage > Browse local files shows your path. Native mode checks appmanifest_590830.acf and the exact stock binaries before applying anything.
 4. Double-click **START_SBOX_KEPLER.cmd** to build, check, temporarily install and launch the renderer directly in that actual folder. Use the extra launchers below for other settings. **No test-copy folder is requested in native mode.**

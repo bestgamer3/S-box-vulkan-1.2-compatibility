@@ -1,0 +1,198 @@
+diff -ru Alpha7/source/engine/Borealis.Vulkan/Device.KeplerGame.cs Alpha8/source/engine/Borealis.Vulkan/Device.KeplerGame.cs
+--- Alpha7/source/engine/Borealis.Vulkan/Device.KeplerGame.cs	2026-12-17 10:43:08.307507807 +0100
++++ Alpha8/source/engine/Borealis.Vulkan/Device.KeplerGame.cs	2026-12-17 10:52:42.449757484 +0100
+@@ -10,8 +10,9 @@
+ {
+     internal bool KeplerGameMode { get; }
+     internal bool KeplerFloat16 { get; private set; }
++    internal bool KeplerScalarBlockLayout { get; private set; }
+     static readonly object keplerLogLock = new();
+-    int keplerPassCount, keplerShaderCount, keplerPipelineCount;
++    int keplerPassCount, keplerDepthPassCount, keplerShaderCount, keplerPipelineCount;
+ 
+     internal void KeplerLog(string text)
+     {
+@@ -28,13 +29,13 @@
+     internal void KeplerPassLogged(int count, bool depth, uint samples)
+     {
+         int n = Interlocked.Increment(ref keplerPassCount);
+-        if (n <= 12) KeplerLog($"CLASSIC PASS #{n}: color={count} depth={depth} samples={samples}");
++        if (n <= 12 || (depth && Interlocked.Increment(ref keplerDepthPassCount) <= 20)) KeplerLog($"CLASSIC PASS #{n}: color={count} depth={depth} samples={samples}");
+     }
+ 
+     internal void KeplerPipelineLogged(string name)
+     {
+         int n = Interlocked.Increment(ref keplerPipelineCount);
+-        if (n <= 20) KeplerLog($"GRAPHICS PIPELINE #{n}: {name}");
++        if (n <= 250) KeplerLog($"GRAPHICS PIPELINE #{n}: {name}");
+     }
+ 
+     readonly ConcurrentDictionary<string, Lazy<byte[]>> keplerShaderResults = new();
+@@ -64,7 +65,7 @@
+                             return null;
+                         }
+                         KeplerLog($"FP16 LEGALIZE BEGIN: {name}; key={key}");
+-                        var result = KeplerShaderCompat.Legalize(copy, directory, key, line => KeplerLog($"{name}: {line}"));
++                        var result = KeplerShaderCompat.Legalize(copy, directory, key, line => KeplerLog($"{name}: {line}"), KeplerScalarBlockLayout);
+                         KeplerLog(result is null ? $"SHADER BLOCKED: {name}; unmatched/unsupported Float16 remains; key={key}" : $"FP16 LEGALIZED: {name}; key={key}");
+                         return result;
+                     }
+diff -ru Alpha7/source/engine/Borealis.Vulkan/Device.KeplerShaderCompat.cs Alpha8/source/engine/Borealis.Vulkan/Device.KeplerShaderCompat.cs
+--- Alpha7/source/engine/Borealis.Vulkan/Device.KeplerShaderCompat.cs	2026-12-17 10:43:21.485429920 +0100
++++ Alpha8/source/engine/Borealis.Vulkan/Device.KeplerShaderCompat.cs	2026-12-17 10:52:42.449545766 +0100
+@@ -34,6 +34,7 @@
+         var u16 = new HashSet<uint>();
+         var u32 = new HashSet<uint>();
+         var floats = new HashSet<uint>();
++        var vectorTypes = new Dictionary<uint, (uint Scalar, uint Count)>();
+         uint glsl = 0;
+         foreach (var i in instructions)
+         {
+@@ -56,6 +57,9 @@
+                         if (i[2] == 32) floats.Add(i[1]);
+                     }
+                     break;
++                case 23:
++                    if (i.Length == 4) vectorTypes[i[1]] = (i[2], i[3]);
++                    break;
+                 case 113:
+                 case 115:
+                 case 124:
+@@ -66,6 +70,14 @@
+         count = 0;
+         if (half.Count == 0 || floats.Count == 0 || u16.Count == 0 || u32.Count == 0) return source;
+         var f32 = new List<uint>(floats)[0];
++        var uint32 = new List<uint>(u32)[0];
++        bool Shape(uint type, HashSet<uint> scalars, out uint scalar, out uint lanes)
++        {
++            if (scalars.Contains(type)) { scalar = type; lanes = 1; return true; }
++            if (vectorTypes.TryGetValue(type, out var v) && scalars.Contains(v.Scalar) && v.Count is >= 2 and <= 4)
++            { scalar = v.Scalar; lanes = v.Count; return true; }
++            scalar = lanes = 0; return false;
++        }
+         var declarations = new List<uint[]>();
+         var vectors = new Dictionary<uint,uint>();
+         var zeros = new Dictionary<uint,uint>();
+@@ -93,25 +105,61 @@
+         var rewritten = new List<uint[]>();
+         foreach (var i in instructions)
+         {
+-            if (i.Length == 4 && Op(i) == 115 && floats.Contains(i[1]) &&
+-                defs.TryGetValue(i[3], out var bit) && Op(bit) == 124 && half.Contains(bit[1]) &&
+-                defs.TryGetValue(bit[3], out var cv) && Op(cv) == 113 && u16.Contains(cv[1]))
++            if (i.Length == 4 && Op(i) == 115 && Shape(i[1], floats, out uint fs, out uint lanes) &&
++                defs.TryGetValue(i[3], out var bit) && Op(bit) == 124 && Shape(bit[1], half, out _, out uint halfLanes) && halfLanes == lanes &&
++                defs.TryGetValue(bit[3], out var cv) && Op(cv) == 113 && Shape(cv[1], u16, out _, out uint intLanes) && intLanes == lanes)
+             {
+-                // float32 <- half bits <- low 16 bits of uint32
+-                uint pair = NewId();
+-                rewritten.Add(Inst(12, Vec2(i[1]), pair, glsl, 62, cv[3]));
+-                rewritten.Add(Inst(81, i[1], i[2], pair, 0));
++                // float32[N] <- half[N] bits <- low 16 bits of uint32[N].
++                var result = new uint[lanes];
++                for (uint lane = 0; lane < lanes; lane++)
++                {
++                    uint input = cv[3];
++                    if (lanes > 1)
++                    {
++                        input = NewId();
++                        rewritten.Add(Inst(81, uint32, input, cv[3], lane));
++                    }
++                    uint pair = NewId();
++                    rewritten.Add(Inst(12, Vec2(fs), pair, glsl, 62, input));
++                    result[lane] = lanes == 1 ? i[2] : NewId();
++                    rewritten.Add(Inst(81, fs, result[lane], pair, 0));
++                }
++                if (lanes > 1)
++                {
++                    var operands = new uint[lanes + 2];
++                    operands[0] = i[1]; operands[1] = i[2];
++                    result.CopyTo(operands, 2);
++                    rewritten.Add(Inst(80, operands));
++                }
+                 count++;
+                 continue;
+             }
+-            if (i.Length == 4 && Op(i) == 113 && u32.Contains(i[1]) &&
+-                defs.TryGetValue(i[3], out var b) && Op(b) == 124 && u16.Contains(b[1]) &&
+-                defs.TryGetValue(b[3], out var fc) && Op(fc) == 115 && half.Contains(fc[1]))
++            if (i.Length == 4 && Op(i) == 113 && Shape(i[1], u32, out uint us, out uint packLanes) &&
++                defs.TryGetValue(i[3], out var b) && Op(b) == 124 && Shape(b[1], u16, out _, out uint bitLanes) && bitLanes == packLanes &&
++                defs.TryGetValue(b[3], out var fc) && Op(fc) == 115 && Shape(fc[1], half, out _, out uint floatLanes) && floatLanes == packLanes)
+             {
+-                // uint32 <- uint16 bits <- rounded half of float32
+-                uint pair = NewId();
+-                rewritten.Add(Inst(80, Vec2(f32), pair, fc[3], Zero(f32)));
+-                rewritten.Add(Inst(12, i[1], i[2], glsl, 58, pair));
++                // uint32[N] <- uint16[N] bits <- rounded half of float32[N].
++                var result = new uint[packLanes];
++                for (uint lane = 0; lane < packLanes; lane++)
++                {
++                    uint input = fc[3];
++                    if (packLanes > 1)
++                    {
++                        input = NewId();
++                        rewritten.Add(Inst(81, f32, input, fc[3], lane));
++                    }
++                    uint pair = NewId();
++                    rewritten.Add(Inst(80, Vec2(f32), pair, input, Zero(f32)));
++                    result[lane] = packLanes == 1 ? i[2] : NewId();
++                    rewritten.Add(Inst(12, us, result[lane], glsl, 58, pair));
++                }
++                if (packLanes > 1)
++                {
++                    var operands = new uint[packLanes + 2];
++                    operands[0] = i[1]; operands[1] = i[2];
++                    result.CopyTo(operands, 2);
++                    rewritten.Add(Inst(80, operands));
++                }
+                 count++;
+                 continue;
+             }
+@@ -153,7 +201,7 @@
+         return false;
+     }
+ 
+-    internal static byte[] Legalize(byte[] source, string directory, string key, Action<string> log)
++    internal static byte[] Legalize(byte[] source, string directory, string key, Action<string> log, bool scalarBlockLayout)
+     {
+         Directory.CreateDirectory(directory);
+         string original = Path.Combine(directory, key + ".original.spv");
+@@ -162,14 +210,21 @@
+         File.WriteAllBytes(original, source);
+         byte[] changed = Rewrite(source, out int count);
+         log($"FP16 PATTERNS MATCHED: {count}");
+-        if (count == 0) return null;
++        if (count == 0)
++        {
++            var sdkDir = Environment.GetEnvironmentVariable("VULKAN_SDK");
++            if (!string.IsNullOrEmpty(sdkDir)) Run(Path.Combine(sdkDir, "Bin", "spirv-dis.exe"), [original, "-o", Path.Combine(directory, key + ".original.spvasm")], log);
++            return null;
++        }
+         File.WriteAllBytes(candidate, changed);
+         var sdk = Environment.GetEnvironmentVariable("VULKAN_SDK");
+         if (string.IsNullOrEmpty(sdk)) { log("VULKAN_SDK missing; cannot validate rewritten shader"); return null; }
+         string opt = Path.Combine(sdk, "Bin", "spirv-opt.exe");
+         string val = Path.Combine(sdk, "Bin", "spirv-val.exe");
+-        if (!Run(opt, ["--target-env=vulkan1.2", "--eliminate-dead-code-aggressive", "--eliminate-dead-const", "--trim-capabilities", candidate, "-o", output], log)) return null;
+-        if (!Run(val, ["--target-env", "vulkan1.2", output], log)) return null;
++        var layout = scalarBlockLayout ? new[] { "--scalar-block-layout" } : Array.Empty<string>();
++        log($"VALIDATOR FEATURES: scalarBlockLayout={scalarBlockLayout}");
++        if (!Run(opt, ["--target-env=vulkan1.2", .. layout, "--eliminate-dead-code-aggressive", "--eliminate-dead-const", "--trim-capabilities", candidate, "-o", output], log)) return null;
++        if (!Run(val, ["--target-env", "vulkan1.2", .. layout, output], log)) return null;
+         var result = File.ReadAllBytes(output);
+         if (HasCapability(result, 9)) { log("Float16 still present after optimization; will not submit"); return null; }
+         // No changes to the descriptor bindings, interfaces or packed 16-bit memory representation.
+diff -ru Alpha7/source/engine/Borealis.Vulkan/Device.cs Alpha8/source/engine/Borealis.Vulkan/Device.cs
+--- Alpha7/source/engine/Borealis.Vulkan/Device.cs	2026-12-17 10:23:39.976602573 +0100
++++ Alpha8/source/engine/Borealis.Vulkan/Device.cs	2026-12-17 10:52:42.450193688 +0100
+@@ -742,7 +742,8 @@
+ 
+ 		foreach ( var f in v12 ) e12.values[f] = s12.values[f];
+ 		KeplerFloat16 = e12.values[VkPhysicalDeviceVulkan12Features.ShaderFloat16] != 0;
+-		KeplerLog($"FEATURE shaderFloat16={KeplerFloat16}");
++		KeplerScalarBlockLayout = e12.values[VkPhysicalDeviceVulkan12Features.ScalarBlockLayout] != 0;
++		KeplerLog($"FEATURE shaderFloat16={KeplerFloat16}; scalarBlockLayout={KeplerScalarBlockLayout}");
+ 		if ( !options.StorageBufferUpdateAfterBind ) e12.values[VkPhysicalDeviceVulkan12Features.DescriptorBindingStorageBufferUpdateAfterBind] = 0;
+ 		if ( options.BufferAddresses ) e12.values[VkPhysicalDeviceVulkan12Features.BufferDeviceAddress] = s12.values[VkPhysicalDeviceVulkan12Features.BufferDeviceAddress];
+ 

@@ -1,0 +1,24 @@
+Alpha 6 actual s&box integration test - 2026-12-17T01:27:07.6656706-08:00
+11.0.101 [C:\Program Files\dotnet\sdk]
+  Determining projects to restore...
+  Restored [LOCAL TEST FOLDER]\source\engine\Borealis.Vulkan\Borealis.Vulkan.csproj (in 2 ms).
+  Borealis.Vulkan -> [LOCAL TEST FOLDER]\build-alpha6\Borealis.Vulkan.dll
+
+Build succeeded.
+    0 Warning(s)
+    0 Error(s)
+
+Time Elapsed 00:00:08.03
+BUILD PASS; patched DLL SHA256: 64E99937D6D8585BD72ED0381F9C5293BEA8B597FABCFE074A1D704BFEA8BEAF
+MATCH bin/managed/Borealis.Vulkan.dll
+MATCH bin/managed/Sandbox.Engine.dll
+MATCH bin/win64/managed/Borealis.Vulkan.dll
+MATCH sbox.exe
+Original: Borealis.Vulkan, Version=1.0.1.0, Culture=neutral, PublicKeyToken=null
+Patch:    Borealis.Vulkan, Version=1.0.1.0, Culture=neutral, PublicKeyToken=null
+Original API entries: 4286; missing: 2
+MISSING: M Borealis.Vulkan.PipelineCacheFile Boolean Save(System.String, System.ReadOnlySpan`1[System.Byte]) True Public
+MISSING: M Borealis.Vulkan.PipelineCacheFile Byte[] Load(System.String, System.String ByRef) True Public
+API COMPATIBILITY CHECK: FAIL
+ERROR: Assembly API check failed. No patch applied.
+FINAL EXIT: 1

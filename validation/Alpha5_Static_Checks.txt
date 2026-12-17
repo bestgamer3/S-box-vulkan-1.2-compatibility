@@ -1,0 +1,6 @@
+WNDCLASSEXW/MSG/MONITORINFO x64 C ABI models: PASS (80/48/40 bytes)
+Cube CPU/shader ABI model: PASS (push constants 128 bytes, vertex 32 bytes)
+Win32/WSI source integration, guarded transfer and retirement order: PASS
+BMP output dimensions/row alignment: PASS
+Five shader entry points and regression-before-window launcher: PASS
+C# compilation / DXC / Vulkan validation and hardware presentation: NOT RUN on authoring host

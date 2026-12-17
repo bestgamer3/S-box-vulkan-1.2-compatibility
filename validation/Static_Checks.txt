@@ -1,0 +1,12 @@
+VkAttachmentDescription: x64 C-ABI model size 36, selected offsets PASS
+VkAttachmentReference: x64 C-ABI model size 8, selected offsets PASS
+VkSubpassDescription: x64 C-ABI model size 72, selected offsets PASS
+VkRenderPassCreateInfo: x64 C-ABI model size 64, selected offsets PASS
+VkFramebufferCreateInfo: x64 C-ABI model size 64, selected offsets PASS
+VkRenderPassBeginInfo: x64 C-ABI model size 64, selected offsets PASS
+Six legacy entry points registered: PASS
+Pipeline and command-list branch/retirement source checks: PASS
+Expected pixel regions: PASS (3072/512/512, generated CPU reference)
+C# compilation: NOT RUN (no .NET SDK)
+DXC and SPIR-V validation: NOT RUN (tools unavailable)
+GT 750M GPU execution / Vulkan validation: NOT RUN (hardware unavailable)

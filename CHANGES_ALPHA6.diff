@@ -1,0 +1,466 @@
+diff -ru Alpha5/source/engine/Borealis.Vulkan/Bindings/VkApi.cs Alpha6/source/engine/Borealis.Vulkan/Bindings/VkApi.cs
+--- Alpha5/source/engine/Borealis.Vulkan/Bindings/VkApi.cs	2026-12-17 10:06:04.441190025 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/Bindings/VkApi.cs	2026-12-17 10:22:53.437733158 +0100
+@@ -388,7 +388,9 @@
+ 	public delegate* unmanaged< nint, VkPipelineInfoKHR*, uint*, VkPipelineExecutablePropertiesKHR*, VkResult > vkGetPipelineExecutablePropertiesKHR;
+ 	public delegate* unmanaged< nint, VkPipelineExecutableInfoKHR*, uint*, VkPipelineExecutableStatisticKHR*, VkResult > vkGetPipelineExecutableStatisticsKHR;
+ 
+-	public VkDeviceApi( VkInstanceApi instance, nint device, bool kepler = false )
++	public VkDeviceApi( VkInstanceApi instance, nint device ) : this( instance, device, false ) { }
++
++	public VkDeviceApi( VkInstanceApi instance, nint device, bool kepler )
+ 	{
+ 		Device = device;
+ 
+diff -ru Alpha5/source/engine/Borealis.Vulkan/CommandList.cs Alpha6/source/engine/Borealis.Vulkan/CommandList.cs
+--- Alpha5/source/engine/Borealis.Vulkan/CommandList.cs	2026-12-17 10:07:31.192352215 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/CommandList.cs	2026-12-17 10:21:17.874075144 +0100
+@@ -1102,21 +1102,17 @@
+ 
+ 	void BeginRenderingCore( ReadOnlySpan<ColorTarget> colors, in DepthTarget depth, RenderingFlags flags, uint width, uint height )
+ 	{
+-		if (device.KeplerComputeProbe)
+-		{
+-			if (flags != RenderingFlags.None || colors.Length != 1 || colors[0].ResolveTarget.IsValid ||
+-				colors[0].Srgb || colors[0].Store == StoreOp.None || depth.ResolveTarget.IsValid ||
+-				depth.ReadOnly || depth.Store == StoreOp.None)
+-				throw new NotSupportedException("Kepler Alpha 4: one color, optional writable depth; no resolves or suspended scopes");
+-			var c = device.InfoOf(colors[0].Texture);
+-			if (c.Format != Format.RGBA8Unorm || c.Samples != 1 || (c.Usage & TextureUsage.ColorTarget) == 0)
+-				throw new NotSupportedException("Kepler Alpha 4 requires an RGBA8 single-sample color target");
+-			if (depth.Texture.IsValid)
+-			{
+-				var d = device.InfoOf(depth.Texture);
+-				if (d.Format != Format.D32Float || d.Samples != 1 || (d.Usage & TextureUsage.DepthTarget) == 0)
+-					throw new NotSupportedException("Kepler Alpha 4 requires single-sample D32 depth");
+-			}
++		var legacy = device.KeplerComputeProbe;
++		var legacySuspend = legacy && (flags & RenderingFlags.Suspend) != 0;
++		if (legacy)
++		{
++			if (depth.ResolveTarget.IsValid || depth.ReadOnly || depth.Store == StoreOp.None)
++				throw new NotSupportedException("Kepler: depth resolve and read-only depth are not yet supported");
++			foreach (ref readonly var color in colors)
++				if (color.ResolveTarget.IsValid || color.Store == StoreOp.None)
++					throw new NotSupportedException("Kepler: use explicit color resolve, not inline resolve or StoreOp.None");
++			// Independent classic passes. BackendContext already requests LOAD on continuation.
++			flags = RenderingFlags.None;
+ 		}
+ 		Recording();
+ 		if ( rendering ) throw new InvalidOperationException( "BeginRendering isn't allowed while rendering: end rendering first" );
+@@ -1130,6 +1126,9 @@
+ 		if ( colors.Length > 8 ) throw new ArgumentException( "At most 8 colour targets" );
+ 
+ 		var attachments = stackalloc VkRenderingAttachmentInfo[Math.Max( colors.Length, 1 )];
++		var legacyColors = stackalloc VkLegacyAttachment[Math.Max(colors.Length, 1)];
++		VkLegacyAttachment legacyDepth = default;
++		uint legacySamples = 0;
+ 		var clears = stackalloc VkClearAttachment[suspend && !resume ? colors.Length + 1 : 0];
+ 		var clearCount = 0;
+ 
+@@ -1162,6 +1161,18 @@
+ 				attachments[i].clearValue = Unsafe.BitCast<System.Numerics.Vector4, VkClearValue>( color.ClearColor );
+ 			}
+ 
++			if (legacy)
++			{
++				uint samples = (uint)Math.Max(record.Info.Samples, 1);
++				if (legacySamples != 0 && legacySamples != samples) throw new NotSupportedException("Kepler: mixed attachment samples");
++				legacySamples = samples;
++				var format = record.External ? record.Format : color.Srgb ? record.Info.Format.Srgb().ToVk() : record.Info.Format.Linear().ToVk();
++				if (legacySuspend) attachments[i].storeOp = (int)StoreOp.Store;
++				legacyColors[i] = Device.KeplerAttachment(format, samples, attachments[i].loadOp, attachments[i].storeOp);
++				if (device.KeplerGameMode)
++					PrepareCarryLoad(color.Texture, record.Image, color.Mip, color.Layer, ImageLayout.ColorTarget,
++						PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetRead | MemoryAccess.ColorTargetWrite);
++			}
+ 			if ( color.ResolveTarget.IsValid )
+ 			{
+ 				ref var resolve = ref device.Get( color.ResolveTarget );
+@@ -1205,6 +1216,17 @@
+ 				depthAttachment.clearValue = new() { depth = depth.ClearDepth, stencil = depth.ClearStencil };
+ 			}
+ 
++			if (legacy)
++			{
++				uint samples = (uint)Math.Max(record.Info.Samples, 1);
++				if (legacySamples != 0 && legacySamples != samples) throw new NotSupportedException("Kepler: mixed attachment samples");
++				legacySamples = samples;
++				if (legacySuspend) depthAttachment.storeOp = (int)StoreOp.Store;
++				legacyDepth = Device.KeplerAttachment(record.Format, samples, depthAttachment.loadOp, depthAttachment.storeOp, true, hasStencil);
++				if (device.KeplerGameMode)
++					PrepareCarryLoad(depth.Texture, record.Image, depth.Mip, depth.Layer, ImageLayout.DepthTarget,
++						PipelineStage.EarlyFragmentTests | PipelineStage.LateFragmentTests, MemoryAccess.DepthTargetRead | MemoryAccess.DepthTargetWrite);
++			}
+ 			// Sample zero is the one mode every device resolves depth and stencil with
+ 			if ( depth.ResolveTarget.IsValid )
+ 			{
+@@ -1242,7 +1264,7 @@
+ 		if ( suspend ) SuspendedTargets.Set( attachments, colors.Length, hasDepth ? &depthAttachment : null, hasStencil, width, height );
+ 
+ 		if (device.KeplerComputeProbe)
+-			BeginKeplerPass(attachments[0], hasDepth ? &depthAttachment : null, info.renderArea);
++			BeginKeplerPass(new ReadOnlySpan<VkLegacyAttachment>(legacyColors, colors.Length), hasDepth ? &legacyDepth : null, attachments, hasDepth ? &depthAttachment : null, info.renderArea);
+ 		else
+ 			vk.vkCmdBeginRendering( Handle, &info );
+ 		if ( clearCount != 0 )
+@@ -1282,23 +1304,22 @@
+ 
+ 	// Each recorded scope owns its native objects until the list retires, never merely until EndRendering.
+ 	List<(ulong Framebuffer, ulong Pass)> keplerPasses;
+-	void BeginKeplerPass(VkRenderingAttachmentInfo color, VkRenderingAttachmentInfo* depth, VkRect2D area)
++	void BeginKeplerPass(ReadOnlySpan<VkLegacyAttachment> colors, VkLegacyAttachment* legacyDepth, VkRenderingAttachmentInfo* colorInfos, VkRenderingAttachmentInfo* depth, VkRect2D area)
+ 	{
+ 		bool hasDepth = depth != null;
+-		ulong pass = device.CreateKeplerPass(VkFormat.R8G8B8A8Unorm,
+-			hasDepth ? VkFormat.D32Sfloat : VkFormat.Undefined,
+-			color.loadOp, color.storeOp, hasDepth ? depth->loadOp : 2, hasDepth ? depth->storeOp : 1);
++		int count = colors.Length + (hasDepth ? 1 : 0);
++		ulong pass = device.CreateKeplerPass(colors, legacyDepth);
+ 		ulong framebuffer = 0;
+ 		try
+ 		{
+-			var views = stackalloc ulong[2];
+-			var clears = stackalloc VkClearValue[2];
+-			views[0] = color.imageView; clears[0] = color.clearValue;
+-			if (hasDepth) { views[1] = depth->imageView; clears[1] = depth->clearValue; }
++			var views = stackalloc ulong[Math.Max(count, 1)];
++			var clears = stackalloc VkClearValue[Math.Max(count, 1)];
++			for (int i = 0; i < colors.Length; i++) { views[i] = colorInfos[i].imageView; clears[i] = colorInfos[i].clearValue; }
++			if (hasDepth) { views[colors.Length] = depth->imageView; clears[colors.Length] = depth->clearValue; }
+ 			var fb = new VkLegacyFramebufferCreateInfo
+ 			{
+ 				sType = VkStructureType.FramebufferCreateInfo, renderPass = pass,
+-				attachmentCount = hasDepth ? 2u : 1u, pAttachments = views,
++				attachmentCount = (uint)count, pAttachments = count == 0 ? null : views,
+ 				width = area.extent.width, height = area.extent.height, layers = 1
+ 			};
+ 			vk.vkCreateFramebuffer(vk.Device, &fb, null, &framebuffer).Check("vkCreateFramebuffer (Kepler)");
+@@ -1306,9 +1327,10 @@
+ 			var begin = new VkLegacyRenderPassBeginInfo
+ 			{
+ 				sType = VkStructureType.RenderPassBeginInfo, renderPass = pass, framebuffer = framebuffer,
+-				renderArea = area, clearValueCount = hasDepth ? 2u : 1u, pClearValues = clears
++				renderArea = area, clearValueCount = (uint)count, pClearValues = count == 0 ? null : clears
+ 			};
+ 			vk.vkCmdBeginRenderPass(Handle, &begin, 0); // VK_SUBPASS_CONTENTS_INLINE
++			if (device.KeplerGameMode) device.KeplerPassLogged(colors.Length, hasDepth, colors.Length > 0 ? colors[0].samples : hasDepth ? legacyDepth->samples : 1);
+ 		}
+ 		catch
+ 		{
+diff -ru Alpha5/source/engine/Borealis.Vulkan/Device.GraphicsPipelines.cs Alpha6/source/engine/Borealis.Vulkan/Device.GraphicsPipelines.cs
+--- Alpha5/source/engine/Borealis.Vulkan/Device.GraphicsPipelines.cs	2026-12-17 10:06:04.462814801 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/Device.GraphicsPipelines.cs	2026-12-17 10:21:17.874670636 +0100
+@@ -270,15 +270,13 @@
+ 	/// </summary>
+ 	public PipelineHandle CreateGraphicsPipeline( in GraphicsPipelineInfo info )
+ 	{
+-		if ( KeplerComputeProbe && ((info.ColorFormats?.Length ?? 0) != 1 ||
+-			info.ColorFormats[0] != Format.RGBA8Unorm || (info.DepthFormat != Format.Unknown && info.DepthFormat != Format.D32Float) ||
+-			info.Samples > 1 || info.MeshShader.IsValid || info.TaskShader.IsValid || info.StencilTest || info.MadeOnBuilders) )
+-			throw new NotSupportedException("Kepler Alpha 4: only immediate, single-sample RGBA8 + optional D32 graphics pipelines");
++		if (KeplerComputeProbe && ((info.ColorFormats?.Length ?? 0) > 8 || info.MeshShader.IsValid || info.TaskShader.IsValid))
++			throw new NotSupportedException("Kepler: classic vertex/fragment pipelines only");
+ 		var layout = PipelineLayout( info.Sets, graphics: true );
+ 		if ( info.MeshShader.IsValid && !Capabilities.MeshShaders ) throw new InvalidOperationException( $"{info.Name}: the device has no mesh shaders" );
+ 		// Optimised links can be as expensive as compilation, so eligible draws defer them to builders.
+ 		// When the shader parts are already made, linking (and making any uncached vertex-input / output state part) is fast.
+-		if ( info.MadeOnBuilders && PipelinesOnBuilders && !(UsesLibraries( info ) && ShaderPartsReady( info, layout ) && !LinksOptimisedAtOnce( info )) ) return Defer( info, layout );
++		if ( !KeplerComputeProbe && info.MadeOnBuilders && PipelinesOnBuilders && !(UsesLibraries( info ) && ShaderPartsReady( info, layout ) && !LinksOptimisedAtOnce( info )) ) return Defer( info, layout );
+ 
+ 		var (pipeline, parts, optimised) = BuildGraphicsPipeline( info, layout, timeLink: true, out _ );
+ 
+@@ -1013,13 +1011,19 @@
+ 		{
+ 			if (library || libraryCount != 0 || parts != PipelineParts.All)
+ 				throw new NotSupportedException("Kepler requires a monolithic graphics pipeline");
+-			compatPass = CreateKeplerPass(vkColorFormats[0], depthFormat, 2, 0, 2, 0);
++			var legacyColors = stackalloc VkLegacyAttachment[Math.Max(colorFormats.Length, 1)];
++			uint samples = (uint)Math.Max(info.Samples, 1);
++			for (int i = 0; i < colorFormats.Length; i++)
++				legacyColors[i] = KeplerAttachment(vkColorFormats[i], samples, 2, 0);
++			var legacyDepth = KeplerAttachment(depthFormat, samples, 2, 0, true, info.DepthFormat.HasStencil());
++			compatPass = CreateKeplerPass(new ReadOnlySpan<VkLegacyAttachment>(legacyColors, colorFormats.Length), depthFormat == VkFormat.Undefined ? null : &legacyDepth);
+ 			create.renderPass = compatPass;
+ 		}
+ 		ulong pipeline;
+ 		try
+ 		{
+ 		using ( Enter( "vkCreateGraphicsPipelines" ) ) using ( InCall( libraryCount > 0 ? "vkCreateGraphicsPipelines (link libraries)"u8 : "vkCreateGraphicsPipelines"u8, info.Name ) ) Vk.vkCreateGraphicsPipelines( Vk.Device, Volatile.Read( ref pipelineCache ), 1, &create, null, &pipeline ).Check( $"vkCreateGraphicsPipelines ({info.Name ?? "link"})" );
++		if (KeplerGameMode) KeplerPipelineLogged(info.Name);
+ 		return pipeline;
+ 		}
+ 		finally
+Only in Alpha6/source/engine/Borealis.Vulkan: Device.KeplerGame.cs
+diff -ru Alpha5/source/engine/Borealis.Vulkan/Device.KeplerRenderPass.cs Alpha6/source/engine/Borealis.Vulkan/Device.KeplerRenderPass.cs
+--- Alpha5/source/engine/Borealis.Vulkan/Device.KeplerRenderPass.cs	2026-12-17 10:06:04.447025731 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/Device.KeplerRenderPass.cs	2026-12-17 10:21:17.872555726 +0100
+@@ -4,44 +4,43 @@
+ 
+ public sealed unsafe partial class Device
+ {
+-    // Compatible passes have the same formats/samples and subpass attachment mapping.
+-    // Load/store do not participate in Vulkan render-pass compatibility.
+-    internal ulong CreateKeplerPass(VkFormat color, VkFormat depth,
+-        int colorLoad, int colorStore, int depthLoad, int depthStore)
++    // Same attachment formats, sample counts and subpass mapping are compatible
++    // even if load/store ops differ. All transitions remain explicit.
++    internal static VkLegacyAttachment KeplerAttachment(VkFormat format, uint samples,
++        int load, int store, bool depth = false, bool stencil = false)
+     {
+-        if (!KeplerComputeProbe) throw new InvalidOperationException("Not in Kepler mode");
+-        bool hasDepth = depth != VkFormat.Undefined;
+-        var attachments = stackalloc VkLegacyAttachment[2];
+-        attachments[0] = new()
++        var layout = depth ? VkImageLayout.DepthStencilAttachmentOptimal : VkImageLayout.ColorAttachmentOptimal;
++        return new()
+         {
+-            format = color, samples = 1,
+-            loadOp = colorLoad, storeOp = colorStore,
+-            stencilLoadOp = 2, stencilStoreOp = 1,
+-            initialLayout = VkImageLayout.ColorAttachmentOptimal,
+-            finalLayout = VkImageLayout.ColorAttachmentOptimal
++            format = format, samples = samples, loadOp = load, storeOp = store,
++            stencilLoadOp = stencil ? load : 2, stencilStoreOp = stencil ? store : 1,
++            initialLayout = layout, finalLayout = layout
+         };
+-        if (hasDepth)
++    }
++
++    internal ulong CreateKeplerPass(ReadOnlySpan<VkLegacyAttachment> colors, VkLegacyAttachment* depth)
++    {
++        if (!KeplerComputeProbe) throw new InvalidOperationException("Not in Kepler mode");
++        if (colors.Length > 8) throw new ArgumentException("Kepler supports at most eight color attachments");
++        int count = colors.Length + (depth != null ? 1 : 0);
++        var attachments = stackalloc VkLegacyAttachment[Math.Max(count, 1)];
++        var refs = stackalloc VkLegacyAttachmentRef[Math.Max(colors.Length, 1)];
++        for (int i = 0; i < colors.Length; i++)
+         {
+-            attachments[1] = new()
+-            {
+-                format = depth, samples = 1,
+-                loadOp = depthLoad, storeOp = depthStore,
+-                stencilLoadOp = 2, stencilStoreOp = 1,
+-                initialLayout = VkImageLayout.DepthStencilAttachmentOptimal,
+-                finalLayout = VkImageLayout.DepthStencilAttachmentOptimal
+-            };
++            attachments[i] = colors[i];
++            refs[i] = new() { attachment = (uint)i, layout = VkImageLayout.ColorAttachmentOptimal };
+         }
+-        var colorRef = new VkLegacyAttachmentRef { attachment = 0, layout = VkImageLayout.ColorAttachmentOptimal };
+-        var depthRef = new VkLegacyAttachmentRef { attachment = 1, layout = VkImageLayout.DepthStencilAttachmentOptimal };
++        if (depth != null) attachments[colors.Length] = *depth;
++        var depthRef = new VkLegacyAttachmentRef { attachment = (uint)colors.Length, layout = VkImageLayout.DepthStencilAttachmentOptimal };
+         var subpass = new VkLegacySubpass
+         {
+-            pipelineBindPoint = Bindings.Vk.BindPointGraphics, colorAttachmentCount = 1,
+-            pColorAttachments = &colorRef, pDepthStencilAttachment = hasDepth ? &depthRef : null
++            pipelineBindPoint = Bindings.Vk.BindPointGraphics, colorAttachmentCount = (uint)colors.Length,
++            pColorAttachments = colors.Length == 0 ? null : refs, pDepthStencilAttachment = depth != null ? &depthRef : null
+         };
+         var ci = new VkLegacyRenderPassCreateInfo
+         {
+-            sType = VkStructureType.RenderPassCreateInfo, attachmentCount = hasDepth ? 2u : 1u,
+-            pAttachments = attachments, subpassCount = 1, pSubpasses = &subpass
++            sType = VkStructureType.RenderPassCreateInfo, attachmentCount = (uint)count,
++            pAttachments = count == 0 ? null : attachments, subpassCount = 1, pSubpasses = &subpass
+         };
+         ulong pass = 0;
+         Vk.vkCreateRenderPass(Vk.Device, &ci, null, &pass).Check("vkCreateRenderPass (Kepler)");
+diff -ru Alpha5/source/engine/Borealis.Vulkan/Device.Resources.cs Alpha6/source/engine/Borealis.Vulkan/Device.Resources.cs
+--- Alpha5/source/engine/Borealis.Vulkan/Device.Resources.cs	2026-12-17 10:11:34.155855819 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/Device.Resources.cs	2026-12-17 10:20:47.548906043 +0100
+@@ -1068,6 +1068,7 @@
+ 		if ( spirv.Length < 20 || spirv.Length % 4 != 0 || MemoryMarshal.Read<uint>( spirv ) != 0x07230203 )
+ 			throw new ArgumentException( $"Shader {name} isn't SPIR-V" );
+ 
++		CheckKeplerShader(spirv, name);
+ 		var hash = pipelineLibraries ? SpirvHash( spirv ) : 0;
+ 		var module = AcquireShaderModule( hash, spirv, name );
+ 		aftermath?.AddShader( spirv, name );
+diff -ru Alpha5/source/engine/Borealis.Vulkan/Device.cs Alpha6/source/engine/Borealis.Vulkan/Device.cs
+--- Alpha5/source/engine/Borealis.Vulkan/Device.cs	2026-12-17 10:11:34.153830744 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/Device.cs	2026-12-17 10:23:39.976602573 +0100
+@@ -84,8 +84,12 @@
+ 
+ 	Device( DeviceOptions options )
+ 	{
+-		KeplerComputeProbe = options.KeplerComputeProbe;
+-		if ( KeplerComputeProbe && (options.MeshShaders || options.PipelineLibraries) )
++		KeplerGameMode = !options.KeplerComputeProbe &&
++			(Environment.GetEnvironmentVariable("SBOX_KEPLER_ALPHA6") == "1" ||
++			Array.Exists(Environment.GetCommandLineArgs(), a => string.Equals(a, "-kepler", StringComparison.OrdinalIgnoreCase)));
++		KeplerComputeProbe = options.KeplerComputeProbe || KeplerGameMode;
++		KeplerLog($"DEVICE ENTRY: opt-in Vulkan 1.2 legacy device; presentation={options.Presentation}; assembly={typeof(Device).Assembly.Location}");
++		if ( KeplerComputeProbe && !KeplerGameMode && (options.MeshShaders || options.PipelineLibraries) )
+ 			throw new ArgumentException( "Alpha 5 requires mesh shaders and pipeline libraries disabled" );
+ 		Profiler = options.Profiler;
+ 		using var timing = Enter( "Device" );
+@@ -105,7 +109,7 @@
+ 		}
+ 
+ 		message = options.Message;
+-		crashReporter = options.CrashReporter;
++		crashReporter = KeplerGameMode ? null : options.CrashReporter;
+ 		crashDumpFolder = options.CrashDumpFolder;
+ 		WatchStaleHandles();
+ 		FramesInFlight = Math.Clamp( options.FramesInFlight, 1, 4 );
+@@ -115,7 +119,7 @@
+ 		if ( loaderVersion < (KeplerComputeProbe ? Api12 : Bindings.Vk.ApiVersion13) ) throw new GpuException( $"The Vulkan loader is {Bindings.Vk.ApiMajor( loaderVersion )}.{Bindings.Vk.ApiMinor( loaderVersion )}; Borealis.Vulkan needs {(KeplerComputeProbe ? "1.2" : "1.3")}" ) { Stage = "loader", Call = "vkEnumerateInstanceVersion" };
+ 
+ 		// GPUPerfAPI must request extensions before instance creation.
+-		var counterSelection = options.GpuCounters;
++		var counterSelection = KeplerGameMode ? null : options.GpuCounters;
+ 		if ( counterSelection is not null && GpuCounters.Prepare() is { } noCounters )
+ 		{
+ 			options.Message?.Invoke( new DeviceMessage( MessageSeverity.Warning, "Borealis.Vulkan.Counters", $"GPU counters are off: {noCounters}" ) );
+@@ -143,7 +147,7 @@
+ 			if ( !extensions.Contains( name ) ) extensions.Add( name );
+ 		}
+ 
+-		foreach ( var name in options.OptionalInstanceExtensions ?? [] )
++		foreach ( var name in KeplerGameMode ? Array.Empty<string>() : options.OptionalInstanceExtensions ?? [] )
+ 		{
+ 			if ( available.Contains( name ) && !extensions.Contains( name ) ) extensions.Add( name );
+ 		}
+@@ -278,6 +282,7 @@
+ 				HostHiddenMemory = hostHidden,
+ 			};
+ 
++			KeplerLog($"ADAPTER: {Adapter.Name} {Adapter.VendorId:X4}:{Adapter.DeviceId:X4} Vulkan {Adapter.ApiVersion} driver {Adapter.DriverVersion}");
+ 			deviceExtensions = DeviceExtensions( PhysicalDevice );
+ 			crashReporter?.SetTag( "gpu_vendor", VendorTag( Adapter.VendorId ) );
+ 
+@@ -289,6 +294,7 @@
+ 			}
+ 
+ 			Vk = CreateLogicalDevice( options, out var features, out var computeFamily );
++			KeplerLog($"LOGICAL DEVICE CREATED; validation={ValidationEnabled}");
+ 			StageAll = Bindings.Vk.StageVertex | Bindings.Vk.StageFragment | Bindings.Vk.StageCompute | (features.meshShaders ? Bindings.Vk.StageTask | Bindings.Vk.StageMesh : 0);
+ 			independentSets = pipelineLibraries && Adapter.VendorId != 0x10DE;
+ 			ComputePushStages = pipelineLibraries ? StageAll : Bindings.Vk.StageCompute;
+@@ -334,7 +340,7 @@
+ 				HostQueryReset = features.hostQueryReset,
+ 				TimestampPeriod = Limits.timestampPeriod,
+ 				MaxTextureSize = (int)Limits.maxImageDimension2D,
+-				ColorSampleCounts = (int)Limits.framebufferColorSampleCounts,
++				ColorSampleCounts = KeplerGameMode ? 1 : (int)Limits.framebufferColorSampleCounts,
+ 				UniformAlignment = (int)Limits.minUniformBufferOffsetAlignment,
+ 				MaxDynamicUniformBuffers = (int)Limits.maxDescriptorSetUniformBuffersDynamic,
+ 				MaxComputeGroups = (maxGroups.X, maxGroups.Y),
+@@ -357,7 +363,7 @@
+ 			}
+ 
+ 			fixedStorageBuffers = Bindless.BufferCount + FixedSingleBuffers;
+-			if ( options.PipelineCacheFolder is { } folder ) pipelineCachePath = PipelineCacheFile.PathFor( folder, properties.vendorID, properties.deviceID, properties.driverVersion, new ReadOnlySpan<byte>( properties.pipelineCacheUUID, 16 ) );
++			if ( !KeplerGameMode && options.PipelineCacheFolder is { } folder ) pipelineCachePath = PipelineCacheFile.PathFor( folder, properties.vendorID, properties.deviceID, properties.driverVersion, new ReadOnlySpan<byte>( properties.pipelineCacheUUID, 16 ) );
+ 
+ 			pipelineCacheGeneration = options.PipelineCacheGeneration;
+ 			CreatePipelineLayouts();
+@@ -366,9 +372,9 @@
+ 				gameCachePath = pipelineCachePath;
+ 				pipelineCachePath += ".menu";
+ 			}
+-			LoadPipelineCache( pipelineCachePath, options.PipelineCacheData );
++			LoadPipelineCache( pipelineCachePath, KeplerGameMode ? null : options.PipelineCacheData );
+ 			using ( Enter( "Create Frames" ) ) CreateFrames();
+-			using ( Enter( "Create Markers" ) ) CreateMarkers( options.ProgressMarkers );
++			using ( Enter( "Create Markers" ) ) CreateMarkers( !KeplerGameMode && options.ProgressMarkers );
+ 			using ( Enter( "Create Default View Set" ) ) CreateDefaultViewSet();
+ 			using ( Enter( "Create Bindless Defaults" ) ) CreateBindlessDefaults();
+ 			using ( Enter( "Create Indirect Counts" ) ) CreateIndirectCounts( driver.driverID, features.drawIndirectCount );
+@@ -376,9 +382,11 @@
+ 
+ 			if ( options.HangWatch ) StartWatch();
+ 			if ( countersPrepared ) OpenCounters( counterSelection );
++			KeplerLog("DEVICE SETUP COMPLETE");
+ 		}
+ 		catch ( Exception e )
+ 		{
++			KeplerLog("DEVICE SETUP FAILURE: " + e);
+ 			if ( e is GpuException { Stage: null } failed && Adapter is { } chosen )
+ 			{
+ 				failed.Stage = Vk is null ? "device" : "setup";
+@@ -733,6 +741,8 @@
+ 		];
+ 
+ 		foreach ( var f in v12 ) e12.values[f] = s12.values[f];
++		KeplerFloat16 = e12.values[VkPhysicalDeviceVulkan12Features.ShaderFloat16] != 0;
++		KeplerLog($"FEATURE shaderFloat16={KeplerFloat16}");
+ 		if ( !options.StorageBufferUpdateAfterBind ) e12.values[VkPhysicalDeviceVulkan12Features.DescriptorBindingStorageBufferUpdateAfterBind] = 0;
+ 		if ( options.BufferAddresses ) e12.values[VkPhysicalDeviceVulkan12Features.BufferDeviceAddress] = s12.values[VkPhysicalDeviceVulkan12Features.BufferDeviceAddress];
+ 
+@@ -767,7 +777,7 @@
+ 		if ( e12.values[VkPhysicalDeviceVulkan12Features.ShaderFloat16] == 0 && deviceExtensions.Contains( "VK_AMD_gpu_shader_half_float" ) )
+ 			extensions.Add( "VK_AMD_gpu_shader_half_float" );
+ 
+-		foreach ( var name in options.OptionalDeviceExtensions?.Invoke( Instance.Instance, PhysicalDevice ) ?? [] )
++		foreach ( var name in KeplerGameMode ? Array.Empty<string>() : options.OptionalDeviceExtensions?.Invoke( Instance.Instance, PhysicalDevice ) ?? [] )
+ 		{
+ 			if ( deviceExtensions.Contains( name ) && !extensions.Contains( name ) ) extensions.Add( name );
+ 		}
+@@ -789,7 +799,7 @@
+ 		}
+ 
+ 		var addressBinding = new VkPhysicalDeviceAddressBindingReportFeaturesEXT { sType = VkStructureType.PhysicalDeviceAddressBindingReportFeaturesExt };
+-		if ( options.ProgressMarkers && messenger != 0 && deviceExtensions.Contains( "VK_EXT_device_address_binding_report" ) )
++		if ( !KeplerGameMode && options.ProgressMarkers && messenger != 0 && deviceExtensions.Contains( "VK_EXT_device_address_binding_report" ) )
+ 		{
+ 			var supportedBinding = new VkPhysicalDeviceAddressBindingReportFeaturesEXT { sType = VkStructureType.PhysicalDeviceAddressBindingReportFeaturesExt };
+ 			var query = new VkPhysicalDeviceFeatures2 { sType = VkStructureType.PhysicalDeviceFeatures2, pNext = &supportedBinding };
+@@ -803,9 +813,9 @@
+ 			}
+ 		}
+ 
+-		if ( options.ProgressMarkers && UsesBufferMarkers( Adapter.VendorId ) && deviceExtensions.Contains( "VK_AMD_buffer_marker" ) ) extensions.Add( "VK_AMD_buffer_marker" );
++		if ( !KeplerGameMode && options.ProgressMarkers && UsesBufferMarkers( Adapter.VendorId ) && deviceExtensions.Contains( "VK_AMD_buffer_marker" ) ) extensions.Add( "VK_AMD_buffer_marker" );
+ 
+-		if ( options.ProgressMarkers && UsesCheckpoints( Adapter.VendorId ) && deviceExtensions.Contains( "VK_NV_device_diagnostic_checkpoints" ) ) extensions.Add( "VK_NV_device_diagnostic_checkpoints" );
++		if ( !KeplerGameMode && options.ProgressMarkers && UsesCheckpoints( Adapter.VendorId ) && deviceExtensions.Contains( "VK_NV_device_diagnostic_checkpoints" ) ) extensions.Add( "VK_NV_device_diagnostic_checkpoints" );
+ 
+ 		var diagnosticsFeatures = new VkPhysicalDeviceDiagnosticsConfigFeaturesNV { sType = VkStructureType.PhysicalDeviceDiagnosticsConfigFeaturesNv };
+ 		var diagnosticsConfig = new VkDeviceDiagnosticsConfigCreateInfoNV { sType = VkStructureType.DeviceDiagnosticsConfigCreateInfoNv, flags = 0x1 | 0x2 | 0x4 };
+@@ -857,7 +867,7 @@
+ 		if ( calibration is not null ) extensions.Add( calibration );
+ 
+ 		var mesh = new VkPhysicalDeviceMeshShaderFeaturesEXT { sType = VkStructureType.PhysicalDeviceMeshShaderFeaturesExt };
+-		if ( options.MeshShaders && deviceExtensions.Contains( "VK_EXT_mesh_shader" ) )
++		if ( !KeplerComputeProbe && options.MeshShaders && deviceExtensions.Contains( "VK_EXT_mesh_shader" ) )
+ 		{
+ 			var supportedMesh = new VkPhysicalDeviceMeshShaderFeaturesEXT { sType = VkStructureType.PhysicalDeviceMeshShaderFeaturesExt };
+ 			var query = new VkPhysicalDeviceFeatures2 { sType = VkStructureType.PhysicalDeviceFeatures2, pNext = &supportedMesh };
+@@ -873,7 +883,7 @@
+ 		}
+ 
+ 		var library = new VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT { sType = VkStructureType.PhysicalDeviceGraphicsPipelineLibraryFeaturesExt };
+-		if ( options.PipelineLibraries && deviceExtensions.Contains( "VK_EXT_graphics_pipeline_library" ) && deviceExtensions.Contains( "VK_KHR_pipeline_library" ) )
++		if ( !KeplerComputeProbe && options.PipelineLibraries && deviceExtensions.Contains( "VK_EXT_graphics_pipeline_library" ) && deviceExtensions.Contains( "VK_KHR_pipeline_library" ) )
+ 		{
+ 			var supportedLibrary = new VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT { sType = VkStructureType.PhysicalDeviceGraphicsPipelineLibraryFeaturesExt };
+ 			var query = new VkPhysicalDeviceFeatures2 { sType = VkStructureType.PhysicalDeviceFeatures2, pNext = &supportedLibrary };
+@@ -1134,6 +1144,7 @@
+ 			if ( level >= MessageSeverity.Warning ) text += DescribeObjects( data );
+ 
+ 			if ( level == MessageSeverity.Error && (types & Bindings.Vk.MessageValidation) != 0 ) Interlocked.Increment( ref device.validationErrors );
++			device.KeplerLog($"VALIDATION {level}: {id} {text}");
+ 			device.message?.Invoke( new DeviceMessage( level, id, text ) );
+ 		}
+ 		catch
+diff -ru Alpha5/source/engine/Borealis.Vulkan/SwapChain.cs Alpha6/source/engine/Borealis.Vulkan/SwapChain.cs
+--- Alpha5/source/engine/Borealis.Vulkan/SwapChain.cs	2026-12-17 10:11:34.155561157 +0100
++++ Alpha6/source/engine/Borealis.Vulkan/SwapChain.cs	2026-12-17 10:21:17.874884807 +0100
+@@ -696,7 +696,13 @@
+ 		}
+ 
+ 		device.RememberEvent( "presented image, result*16+image:", (int)result * 16 + index );
+-		if (result == VkResult.Success || result == VkResult.Suboptimal) AcceptedPresents++;
++		if (result == VkResult.Success || result == VkResult.Suboptimal)
++		{
++			AcceptedPresents++;
++			if (device.KeplerGameMode && (AcceptedPresents <= 3 || AcceptedPresents % 120 == 0))
++				device.KeplerLog($"PRESENT ACCEPTED #{AcceptedPresents}; validation errors={device.ValidationErrors}");
++		}
++		else if (device.KeplerGameMode) device.KeplerLog($"PRESENT RESULT: {result}");
+ 		if (result == VkResult.ErrorOutOfDate) OutOfDatePresents++;
+ 		if ( result is VkResult.ErrorOutOfDate or VkResult.Suboptimal ) outOfDate = true;
+ 		else device.Check( result, "vkQueuePresentKHR" );

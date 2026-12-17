@@ -1,0 +1,45 @@
+; Exercise vector unpack/pack and a storage-buffer layout allowed only with scalarBlockLayout.
+OpCapability Shader
+OpCapability Float16
+OpCapability Int16
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 12
+OpMemberDecorate %block 2 Offset 24
+OpMemberDecorate %block 3 Offset 40
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%f16 = OpTypeFloat 16
+%u16 = OpTypeInt 16 0
+%u32 = OpTypeInt 32 0
+%v3 = OpTypeVector %f32 3
+%fv4 = OpTypeVector %f32 4
+%hv4 = OpTypeVector %f16 4
+%uv4 = OpTypeVector %u32 4
+%sv4 = OpTypeVector %u16 4
+%two = OpConstant %u32 2
+%three = OpConstant %u32 3
+%block = OpTypeStruct %v3 %v3 %uv4 %uv4
+%ptr_block = OpTypePointer StorageBuffer %block
+%ptr_uv4 = OpTypePointer StorageBuffer %uv4
+%buf = OpVariable %ptr_block StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%in = OpAccessChain %ptr_uv4 %buf %two
+%x = OpLoad %uv4 %in
+%shorts = OpUConvert %sv4 %x
+%halves = OpBitcast %hv4 %shorts
+%floats = OpFConvert %fv4 %halves
+%rehalf = OpFConvert %hv4 %floats
+%rebits = OpBitcast %sv4 %rehalf
+%packed = OpUConvert %uv4 %rebits
+%out = OpAccessChain %ptr_uv4 %buf %three
+OpStore %out %packed
+OpReturn
+OpFunctionEnd

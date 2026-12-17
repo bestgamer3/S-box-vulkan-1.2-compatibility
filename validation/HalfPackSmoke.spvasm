@@ -1,0 +1,38 @@
+; Minimal packed half roundtrip from an input float in a storage buffer.
+OpCapability Shader
+OpCapability Float16
+OpCapability Int16
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 4
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%f16 = OpTypeFloat 16
+%u16 = OpTypeInt 16 0
+%u32 = OpTypeInt 32 0
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%block = OpTypeStruct %f32 %f32
+%ptr_block = OpTypePointer StorageBuffer %block
+%ptr_f32 = OpTypePointer StorageBuffer %f32
+%buf = OpVariable %ptr_block StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%in = OpAccessChain %ptr_f32 %buf %zero
+%x = OpLoad %f32 %in
+%half = OpFConvert %f16 %x
+%bits = OpBitcast %u16 %half
+%packed = OpUConvert %u32 %bits
+%low = OpUConvert %u16 %packed
+%unpacked = OpBitcast %f16 %low
+%y = OpFConvert %f32 %unpacked
+%out = OpAccessChain %ptr_f32 %buf %one
+OpStore %out %y
+OpReturn
+OpFunctionEnd

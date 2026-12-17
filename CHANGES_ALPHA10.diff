@@ -1,0 +1,354 @@
+--- a/source/engine/Borealis.Vulkan/Device.cs
++++ b/source/engine/Borealis.Vulkan/Device.cs
+@@ -365,7 +365,15 @@
+ 			fixedStorageBuffers = Bindless.BufferCount + FixedSingleBuffers;
+ 			if ( !KeplerGameMode && options.PipelineCacheFolder is { } folder ) pipelineCachePath = PipelineCacheFile.PathFor( folder, properties.vendorID, properties.deviceID, properties.driverVersion, new ReadOnlySpan<byte>( properties.pipelineCacheUUID, 16 ) );
+ 
++            // Alpha 10: only an explicitly opted-in, isolated cache folder, never the stock game cache.
++            if ( KeplerGameMode && Environment.GetEnvironmentVariable("SBOX_KEPLER_PIPELINE_CACHE") is { Length: > 0 } isolatedCache )
++            {
++                pipelineCachePath = PipelineCacheFile.PathFor( isolatedCache, properties.vendorID, properties.deviceID, properties.driverVersion, new ReadOnlySpan<byte>( properties.pipelineCacheUUID, 16 ) );
++                KeplerLog("PERF CACHE PATH: " + pipelineCachePath);
++            }
++
+ 			pipelineCacheGeneration = options.PipelineCacheGeneration;
++            if ( KeplerGameMode && pipelineCachePath is not null ) pipelineCacheGeneration = 10001;
+ 			CreatePipelineLayouts();
+ 			if ( options.DeferRecordedShaders && pipelineCachePath is not null )
+ 			{
+--- a/source/engine/Borealis.Vulkan/Device.Resources.cs
++++ b/source/engine/Borealis.Vulkan/Device.Resources.cs
+@@ -1347,16 +1347,35 @@
+ 		ViewSetLayout = CreateBindingLayout( viewSlots );
+ 	}
+ 
+-	void LoadPipelineCache( string path, byte[] fallback )
++	static bool KeplerCacheTooLarge(string path)
++    {
++        try { return System.IO.File.Exists(path) && new System.IO.FileInfo(path).Length > 64L * 1024 * 1024 + 24; }
++        catch (System.IO.IOException) { return true; }
++        catch (UnauthorizedAccessException) { return true; }
++    }
++
++    void LoadPipelineCache( string path, byte[] fallback )
+ 	{
+ 		if ( path is not null )
+ 		{
+ 			using var load = Enter( "Load Pipeline Cache" );
+-			if ( PipelineCacheFile.Load( path, data => CreatePipelineCache( data, fromFile: true ), out var problem, pipelineCacheGeneration ) ) return;
+-			if ( problem is not null ) CacheUnusable( "pipeline_cache", "PipelineCacheFile.Load", problem );
++			// Legacy laptop: cap the persistent cache so a giant driver blob cannot consume RAM.
++            // The original game cache path and behavior are untouched.
++            if (KeplerGameMode && KeplerCacheTooLarge(path))
++                KeplerLog("PERF CACHE SKIP: file exceeds 64 MiB");
++            else
++            {
++                if ( PipelineCacheFile.Load( path, data => CreatePipelineCache( data, fromFile: true ), out var problem, pipelineCacheGeneration ) )
++                {
++                    KeplerLog($"PERF CACHE LOAD: accepted={PipelineCacheLoaded}");
++                    return;
++                }
++                if ( problem is not null ) CacheUnusable( "pipeline_cache", "PipelineCacheFile.Load", problem );
++            }
+ 		}
+ 
+ 		CreatePipelineCache( fallback );
++        if (KeplerGameMode && path is not null) KeplerLog("PERF CACHE LOAD: empty");
+ 	}
+ 
+ 	void CreatePipelineCache( ReadOnlySpan<byte> data, bool fromFile = false )
+@@ -1460,7 +1479,7 @@
+ 
+ 		// Made from what the cache had (nothing new), or grown past what a file holds: looked at again once more are made
+ 		var size = CacheSize();
+-		if ( size == savedSize || size == 0 || size > PipelineCacheFile.MaxBytes )
++		if ( size == savedSize || size == 0 || size > (KeplerGameMode ? 64u * 1024 * 1024 : (uint)PipelineCacheFile.MaxBytes) )
+ 		{
+ 			Volatile.Write( ref pipelinesSaved, made );
+ 			return false;
+@@ -1480,6 +1499,7 @@
+ 			System.Runtime.InteropServices.NativeMemory.Free( data );
+ 		}
+ 
++        if (KeplerGameMode) KeplerLog($"PERF CACHE SAVED: {size} bytes");
+ 		savedSize = size;
+ 		Volatile.Write( ref pipelinesSaved, made );
+ 		return true;
+--- a/source/engine/Borealis.Vulkan/SwapChain.cs
++++ b/source/engine/Borealis.Vulkan/SwapChain.cs
+@@ -98,6 +98,28 @@
+ 
+ 	/// <summary>Present calls accepted by Vulkan, including suboptimal results.</summary>
+ 	public long AcceptedPresents { get; private set; }
++    long keplerLastPresent, keplerSampleStart, keplerSampleCount;
++    double keplerMaxMs;
++    void KeplerSamplePresent()
++    {
++        if (!device.KeplerGameMode) return;
++        var now = System.Diagnostics.Stopwatch.GetTimestamp();
++        if (keplerLastPresent == 0) { keplerLastPresent = keplerSampleStart = now; return; }
++        double ms = (now - keplerLastPresent) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
++        keplerLastPresent = now;
++        keplerMaxMs = Math.Max(keplerMaxMs, ms);
++        keplerSampleCount++;
++        if (keplerSampleCount < 120) return;
++        double elapsed = (now - keplerSampleStart) / (double)System.Diagnostics.Stopwatch.Frequency;
++        var mem = device.DeviceLocalMemory();
++        var alloc = device.MemoryUsage;
++        var pipelines = device.PipelineCreation;
++        device.KeplerLog(FormattableString.Invariant($"PERF SAMPLE: presents={AcceptedPresents}; output={Width}x{Height}; fps={keplerSampleCount / Math.Max(elapsed, 0.001):F2}; avg_ms={elapsed * 1000 / keplerSampleCount:F2}; max_ms={keplerMaxMs:F2}; driver_budget={device.HasDriverMemoryBudget}; vram_mib={mem.Used / 1048576}; budget_mib={mem.Budget / 1048576}; allocator_used_mib={alloc.Used / 1048576}; allocator_reserved_mib={alloc.Reserved / 1048576}; pipelines={pipelines.Made}; pipeline_ms={pipelines.Ms:F1}; validation={device.ValidationEnabled}"));
++        keplerSampleStart = now;
++        keplerSampleCount = 0;
++        keplerMaxMs = 0;
++    }
++
+ 
+ 	/// <summary>Presentation calls returning VK_ERROR_OUT_OF_DATE_KHR.</summary>
+ 	public long OutOfDatePresents { get; private set; }
+@@ -699,6 +721,7 @@
+ 		if (result == VkResult.Success || result == VkResult.Suboptimal)
+ 		{
+ 			AcceptedPresents++;
++            try { KeplerSamplePresent(); } catch (Exception) { /* Optional performance telemetry must never block presentation. */ }
+ 			if (device.KeplerGameMode && (AcceptedPresents <= 3 || AcceptedPresents % 120 == 0))
+ 				device.KeplerLog($"PRESENT ACCEPTED #{AcceptedPresents}; validation errors={device.ValidationErrors}");
+ 		}
+--- a/Test-Sbox.ps1
++++ b/Test-Sbox.ps1
+@@ -1,9 +1,10 @@
+-param([string]$GameRoot,[string]$TestRoot,[switch]$NoSyncValidation,[switch]$BuildOnly,[switch]$CpuGeometry,[switch]$LocalSandbox)
++param([string]$GameRoot,[string]$TestRoot,[switch]$NoSyncValidation,[switch]$BuildOnly,[switch]$CpuGeometry,[switch]$LocalSandbox,[ValidateSet('Keep','Performance','Balanced','Quality')][string]$Preset='Performance',[switch]$Diagnostic,[switch]$WarmCache,[switch]$FSR1)
+ $ErrorActionPreference='Stop'
+ Set-Location -LiteralPath $PSScriptRoot
+-$log=Join-Path $PSScriptRoot 'Kepler_Alpha9.txt'
+-$rendererLog=Join-Path $PSScriptRoot 'Kepler_Alpha9_Renderer.txt'
+-Set-Content -LiteralPath $log -Encoding UTF8 -Value "Alpha 9 local-host s&box integration test - $(Get-Date -Format o)"
++. (Join-Path $PSScriptRoot 'Video-Preset.ps1')
++$log=Join-Path $PSScriptRoot 'Kepler_Alpha10.txt'
++$rendererLog=Join-Path $PSScriptRoot 'Kepler_Alpha10_Renderer.txt'
++Set-Content -LiteralPath $log -Encoding UTF8 -Value "Alpha 10 performance s&box integration test - $(Get-Date -Format o)"
+ Remove-Item -LiteralPath $rendererLog -ErrorAction SilentlyContinue
+ function Log($message) { Add-Content -LiteralPath $log -Encoding UTF8 -Value "$message"; Write-Host "$message" }
+ function Invoke-Tool($exe,[string[]]$arguments) {
+@@ -28,8 +29,10 @@
+     }
+ }
+ $installed=$false
++$videoInstalled=$false
++Remove-Item Env:SBOX_KEPLER_PIPELINE_CACHE -ErrorAction SilentlyContinue
+ $engineInstalled=$false
+-$localTrace=Join-Path $PSScriptRoot "Kepler_Alpha9_LocalHost.txt"
++$localTrace=Join-Path $PSScriptRoot "Kepler_Alpha10_LocalHost.txt"
+ Remove-Item -LiteralPath $localTrace -ErrorAction SilentlyContinue
+ Remove-Item Env:SBOX_KEPLER_LOCAL_SANDBOX,Env:SBOX_KEPLER_LOCAL_LOG -ErrorAction SilentlyContinue
+ $backup=$null
+@@ -43,7 +46,7 @@
+     $dotnet=(Get-Command dotnet -ErrorAction Stop).Source
+     $rc=Invoke-Tool $dotnet @('--list-sdks')
+     if ($rc -ne 0) { throw 'dotnet failed' }
+-    $output=Join-Path $PSScriptRoot 'build-alpha9'
++    $output=Join-Path $PSScriptRoot 'build-alpha10'
+     $project=Join-Path $PSScriptRoot 'source\engine\Borealis.Vulkan\Borealis.Vulkan.csproj'
+     $rc=Invoke-Tool $dotnet @('build',$project,'-c','Release','-o',$output,'--nologo')
+     if ($rc -ne 0) { throw "Renderer compilation failed: $rc" }
+@@ -118,7 +121,7 @@
+         $rc=Invoke-Tool $dotnet @((Join-Path $localTools 'LocalHostPatch.dll'),$engineTarget,$enginePatched)
+         if ($rc -ne 0 -or !(Test-Path -LiteralPath $enginePatched -PathType Leaf)) { throw 'Local-host patch refused; no files modified.' }
+         # This is a separate, opt-in local game session; auth and package checks stay unchanged.
+-        Set-Content -LiteralPath $localTrace -Encoding UTF8 -Value 'Alpha 9 local Sandbox host runtime trace'
++        Set-Content -LiteralPath $localTrace -Encoding UTF8 -Value 'Alpha 10 local Sandbox host runtime trace (Alpha 9 patch)'
+         $env:SBOX_KEPLER_LOCAL_SANDBOX='1'
+         $env:SBOX_KEPLER_LOCAL_LOG=$localTrace
+         Copy-Item -LiteralPath $engineTarget -Destination $engineBackup
+@@ -127,15 +130,23 @@
+         Copy-Item -LiteralPath $enginePatched -Destination $engineTarget -Force
+         Log 'LOCAL MODE: experimental Sandbox-only no-lobby engine branch installed in test copy.'
+     } else { Log 'ONLINE MODE: stock engine, Alpha 8 renderer only.' }
++    if (Test-Path -LiteralPath (Join-Path $TestRoot 'config\.kepler-alpha10-video')) { throw 'Leftover video snapshot. Run RESTORE_TEST_COPY.cmd.' }
++    if ($Preset -ne 'Keep') {
++        $rc=Invoke-Tool 'powershell.exe' @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'validation\Test-VideoPreset.ps1'))
++        if ($rc -ne 0) { throw 'Video preset fixture failed; refusing preset changes.' }
++        Set-KeplerVideo $TestRoot $Preset ([bool]$FSR1)
++        $videoInstalled=$true
++        Log "VIDEO PRESET: $Preset; experimental FSR1=$([bool]$FSR1); temporary test-copy video settings"
++    } else { Log 'VIDEO PRESET: Keep current settings' }
+     Copy-Item -LiteralPath $patchTarget -Destination $backup
+     $installed=$true
+     Move-Item -LiteralPath $r2r -Destination $r2rBackup
+     Copy-Item -LiteralPath $patched -Destination $patchTarget -Force
+     Log 'PATCH APPLIED TO TEST COPY ONLY; stock R2R renderer disabled.'
+-    Set-Content -LiteralPath $rendererLog -Encoding UTF8 -Value 'Alpha 8 renderer runtime trace (Alpha 9 local-host test)'
++    Set-Content -LiteralPath $rendererLog -Encoding UTF8 -Value 'Alpha 10 renderer performance trace'
+     $env:SBOX_KEPLER_ALPHA6='1'
+     $env:SBOX_KEPLER_LOG=$rendererLog
+-    $shaderDumps=Join-Path $PSScriptRoot 'ShaderDumps_Alpha8'
++    $shaderDumps=Join-Path $PSScriptRoot 'ShaderDumps_Alpha10'
+     New-Item -ItemType Directory -Path $shaderDumps -Force | Out-Null
+     $env:SBOX_KEPLER_SHADER_DUMPS=$shaderDumps
+     if (!$env:VULKAN_SDK -or !(Test-Path (Join-Path $env:VULKAN_SDK 'Bin\spirv-opt.exe')) -or !(Test-Path (Join-Path $env:VULKAN_SDK 'Bin\spirv-val.exe'))) { Log 'WARNING: Vulkan SDK spirv-opt/spirv-val missing; FP16 shaders will remain blocked and be saved for analysis.' }
+@@ -145,7 +156,23 @@
+     $env:BOREALIS_HANGWATCH='0'
+     $oldEnginePath=[Environment]::GetEnvironmentVariable('FACEPUNCH_ENGINE','User')
+     $enginePathCaptured=$true
+-    $argsList=@('-kepler','-novr','-no-meshlets','-no-hiz-occlusion','-borealisvulkan-validation','-borealisvulkan-nomarkers','-borealisvulkan-nopipelinecache')
++    $argsList=@('-kepler','-novr','-no-meshlets','-no-hiz-occlusion','-borealisvulkan-nomarkers','-borealisvulkan-nopipelinecache')
++    if ($Diagnostic) {
++        $argsList += '-borealisvulkan-validation'
++        if (!$NoSyncValidation) { $argsList += '-borealisvulkan-syncvalidation' }
++        Log 'DIAGNOSTIC MODE: validation requested; synchronization unless explicitly disabled, persistent cache off.'
++    } else {
++        Log 'PERFORMANCE MODE: no requested Vulkan validation layer; not a validation pass.'
++        if ($WarmCache) {
++            $mode=if ($CpuGeometry) { 'cpu' } else { 'gpu' }
++            $cacheRoot=Join-Path $PSScriptRoot ('PipelineCache_Alpha10_'+$mode+'_'+(Get-FileHash -LiteralPath $patched).Hash)
++            New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
++            $env:SBOX_KEPLER_PIPELINE_CACHE=$cacheRoot
++            Log "ISOLATED CACHE EXPERIMENT: $cacheRoot (no stock cache read/write)"
++        }
++    }
++    if ($Preset -eq 'Quality') { $argsList += @('-width','1920','-height','1080','-sw','-msaa','0','-novsync') }
++    elseif ($Preset -ne 'Keep') { $argsList += @('-width','1280','-height','720','-sw','-msaa','0','-novsync') }
+     if ($CpuGeometry) {
+         $argsList += '-no-gpudriven'
+         Log 'GEOMETRY MODE: CPU fallback (same as Alpha 7, with sprite fix)'
+@@ -153,18 +180,23 @@
+         $argsList += @('-no-resident','-no-gpudriven-visibility')
+         Log 'GEOMETRY MODE: GPU-driven vertex fetch with vector FP16 fallback; resident/visibility optimizations off'
+     }
+-    if (!$NoSyncValidation) { $argsList += '-borealisvulkan-syncvalidation' }
+     $started=Get-Date
+     Log "Launching $TestRoot\sbox.exe $argsList"
+     $proc=Start-Process -FilePath (Join-Path $TestRoot 'sbox.exe') -WorkingDirectory $TestRoot -ArgumentList $argsList -PassThru -Wait
+     Log "Game launcher exit code: $($proc.ExitCode)"
+     $trace=Get-Content -LiteralPath $rendererLog -Raw
+     if ($trace -notmatch 'DEVICE ENTRY') { Log 'RESULT: PATCH NOT OBSERVED (possible Steam redirection or failure before device creation)' }
+-    elseif ($trace -match 'SHADER BLOCKED') { Log 'RESULT: ONE OR MORE SHADERS REMAIN BLOCKED; examine diagnostics and ShaderDumps_Alpha8' }
++    elseif ($trace -match 'SHADER BLOCKED') { Log 'RESULT: ONE OR MORE SHADERS REMAIN BLOCKED; examine diagnostics and ShaderDumps_Alpha10' }
+     elseif ($trace -match 'PRESENT ACCEPTED') { Log 'RESULT: VULKAN PRESENTATION OBSERVED; inspect screen and validation logs (not proof of playable menu)'; $exitCode=0 }
+     elseif ($trace -match 'DEVICE SETUP COMPLETE') { Log 'RESULT: ENGINE DEVICE CREATED; no recorded present' }
+     else { Log 'RESULT: ENGINE DEVICE ENTRY OBSERVED; initialization incomplete' }
++    if ($proc.ExitCode -ne 0) { Log 'Game process returned a nonzero exit code.'; $exitCode=1 }
+     if ($trace -match 'VALIDATION Error') { Log 'VULKAN VALIDATION ERRORS DETECTED'; $exitCode=2 }
++    if (!$Diagnostic) { Log 'Validation not requested: absence of validation messages is NOT evidence of correctness.' }
++    $samples=Select-String -LiteralPath $rendererLog -Pattern 'PERF SAMPLE:' | ForEach-Object { $_.Line }
++    $perfReport=Join-Path $PSScriptRoot 'Kepler_Alpha10_Performance.txt'
++    Set-Content -LiteralPath $perfReport -Encoding UTF8 -Value (@("Preset=$Preset; FSR1=$([bool]$FSR1); diagnostic=$([bool]$Diagnostic); cache=$([bool]($WarmCache -and !$Diagnostic)); CPU=$([bool]$CpuGeometry)",'Presentation timing, not GPU execution time; includes loading/menu if present.') + @($samples))
++    Log "Performance samples: $perfReport" 
+     if ($LocalSandbox) {
+         if ((Get-Content -LiteralPath $localTrace -Raw) -match 'LOCAL HOST RETAINED') {
+             Log 'LOCAL HOST BRANCH OBSERVED; verify player spawn and movement manually.'
+@@ -195,6 +227,11 @@
+         } catch { Log "ENGINE RESTORE FAILED: $_ ; run RESTORE_TEST_COPY.cmd"; $exitCode=1 }
+     }
+     Remove-Item Env:SBOX_KEPLER_LOCAL_SANDBOX,Env:SBOX_KEPLER_LOCAL_LOG -ErrorAction SilentlyContinue
++    if ($videoInstalled) {
++        try { Restore-KeplerVideo $TestRoot; Log 'Test copy video settings restored.' }
++        catch { Log "VIDEO RESTORE FAILED: $_ ; run RESTORE_TEST_COPY.cmd"; $exitCode=1 }
++    }
++    Remove-Item Env:SBOX_KEPLER_PIPELINE_CACHE -ErrorAction SilentlyContinue
+     if ($enginePathCaptured) {
+         try {
+             if ([Environment]::GetEnvironmentVariable('FACEPUNCH_ENGINE','User') -eq $TestRoot) {
+--- a/Restore-TestCopy.ps1
++++ b/Restore-TestCopy.ps1
+@@ -16,4 +16,6 @@
+         Write-Host "Restored $target"
+     }
+ }
++. (Join-Path $PSScriptRoot 'Video-Preset.ps1')
++Restore-KeplerVideo $root
+ Write-Host 'Recovery finished. Original Steam installation was not modified.'
+--- a/Video-Preset.ps1
++++ b/Video-Preset.ps1
+@@ -0,0 +1,91 @@
++# Temporary video-cookie preset scoped to the separate test copy.
++function Assert-PlainPath([string]$path) {
++    if (Test-Path -LiteralPath $path) {
++        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
++            throw "Refusing reparse point: $path"
++        }
++    }
++}
++function Restore-KeplerVideo([string]$root) {
++    $config=Join-Path $root 'config'
++    $snapshot=Join-Path $config '.kepler-alpha10-video'
++    Assert-PlainPath $config
++    Assert-PlainPath $snapshot
++    if (!(Test-Path -LiteralPath $snapshot)) { return }
++    # No file is changed before ready is written.
++    if (!(Test-Path -LiteralPath (Join-Path $snapshot 'ready') -PathType Leaf)) {
++        throw "Incomplete video backup: $snapshot. No preset writes should have occurred. Inspect before removing."
++    }
++    foreach ($name in @('video.json','video.json.backup')) {
++        $target=Join-Path $config $name
++        $saved=Join-Path $snapshot $name
++        $absent=Join-Path $snapshot ($name+'.absent')
++        Assert-PlainPath $target
++        Assert-PlainPath $saved
++        Assert-PlainPath $absent
++        if ((Test-Path -LiteralPath $saved -PathType Leaf) -and !(Test-Path -LiteralPath $absent)) {
++            Copy-Item -LiteralPath $saved -Destination $target -Force
++        } elseif ((Test-Path -LiteralPath $absent -PathType Leaf) -and !(Test-Path -LiteralPath $saved)) {
++            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
++        } else { throw "Missing or ambiguous preset backup: $name" }
++    }
++    # Remove only our known snapshot files; no recursive deletion.
++    foreach ($name in @('video.json','video.json.backup','video.json.absent','video.json.backup.absent','ready')) {
++        $file=Join-Path $snapshot $name
++        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
++    }
++    Remove-Item -LiteralPath $snapshot
++}
++function Set-KeplerVideo([string]$root,[string]$preset,[bool]$fsr) {
++    if ($preset -notin @('Performance','Balanced','Quality')) { throw 'Unknown graphics preset.' }
++    $config=Join-Path $root 'config'
++    Assert-PlainPath $config
++    $snapshot=Join-Path $config '.kepler-alpha10-video'
++    if (Test-Path -LiteralPath $snapshot) { throw 'Leftover video preset backup. Run RESTORE_TEST_COPY.cmd.' }
++    if (!(Test-Path -LiteralPath $config)) { New-Item -ItemType Directory -Path $config | Out-Null }
++    foreach ($name in @('video.json','video.json.backup')) {
++        Assert-PlainPath (Join-Path $config $name)
++    }
++    # The engine reads .backup first if it exists. Match its precedence.
++    $cookies=[ordered]@{}
++    foreach ($name in @('video.json.backup','video.json')) {
++        $file=Join-Path $config $name
++        if (Test-Path -LiteralPath $file -PathType Leaf) {
++            $source=Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
++            if ($null -eq $source -or $source -isnot [System.Management.Automation.PSCustomObject]) { throw "Unexpected video cookie format: $file" }
++            foreach ($prop in $source.PSObject.Properties) { $cookies[$prop.Name]=$prop.Value }
++            break
++        }
++    }
++    # Values are JSON-encoded strings inside each CookieItem, not raw numbers.
++    $texture=0; $shadow=0; $fog=-1; $water=0; $scale=0.6; $width=1280; $height=720
++    if ($preset -eq 'Balanced') { $texture=1; $scale=0.8 }
++    if ($preset -eq 'Quality') { $texture=2; $shadow=1; $fog=0; $water=1; $scale=1.0; $width=1920; $height=1080 }
++    $mode=if ($fsr -and $scale -lt 1.0) { 2 } else { 0 }
++    $values=[ordered]@{
++        'texture.quality'=$texture; 'shadow.quality'=$shadow; 'volumetricfog.quality'=$fog; 'water.quality'=$water
++        'render.scale'=$scale; 'upscaler.mode'=$mode; 'upscaler.fsr1_sharpness'=0.25
++        'aa.mode'=0; 'postprocess.split'=$true; 'postprocess.ao'=-1; 'postprocess.dof'=-1
++        'postprocess.ssr'=-1; 'postprocess.motionblur'=-1; 'postprocess.bloom'=$false
++        'defaultreswidth'=$width; 'defaultresheight'=$height; 'borderless'=$false; 'fullscreen'=$false; 'vsync'=$false
++    }
++    # Without a stored native MSAA enum the engine defaults to NONE; launch adds -msaa 0.
++    $cookies.Remove('aaquality')
++    foreach ($key in $values.Keys) {
++        $cookies[$key]=[ordered]@{Value=(ConvertTo-Json -InputObject $values[$key] -Compress);Timeout=-1;DeleteAt=0}
++    }
++    $json=ConvertTo-Json -InputObject $cookies -Depth 20
++    New-Item -ItemType Directory -Path $snapshot | Out-Null
++    foreach ($name in @('video.json','video.json.backup')) {
++        $file=Join-Path $config $name
++        if (Test-Path -LiteralPath $file -PathType Leaf) {
++            Copy-Item -LiteralPath $file -Destination (Join-Path $snapshot $name)
++        } else { New-Item -ItemType File -Path (Join-Path $snapshot ($name+'.absent')) | Out-Null }
++    }
++    New-Item -ItemType File -Path (Join-Path $snapshot 'ready') | Out-Null
++    try {
++        foreach ($name in @('video.json','video.json.backup')) {
++            [IO.File]::WriteAllText((Join-Path $config $name),$json,[Text.UTF8Encoding]::new($false))
++        }
++    } catch { Restore-KeplerVideo $root; throw }
++}

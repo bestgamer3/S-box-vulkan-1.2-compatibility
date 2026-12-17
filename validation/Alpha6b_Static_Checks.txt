@@ -1,0 +1,13 @@
+PASS: recorded Alpha 6 build succeeded, baseline 4286 entries, two missing
+PASS: original Save signature restored, forwards generation zero
+PASS: original Load signature restored, forwards out problem and generation zero
+PASS: one-argument Load and generation-aware methods retained
+PASS: metadata guard remains mandatory and tests built DLL
+PASS: exact overload tests use typed delegates
+PASS: cache behavior tests include checksum error, generation mismatch and failed-save preservation
+PASS: API check executes before any game copy or patch
+PASS: original clone and restore paths retained
+PASS: Alpha 6b output log names
+PASS: project XML parsed
+LIMIT: static checks only. DLL compilation, reflection verification and cache behavior tests must run on Windows .NET 11.
+PASS: all other renderer and regression source files byte-identical to Alpha 6

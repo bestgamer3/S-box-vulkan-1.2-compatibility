@@ -1,0 +1,59 @@
+Alpha 5 build and run - 2026-12-17T01:16:30.7263806-08:00
+11.0.101 [C:\Program Files\dotnet\sdk]
+Shader compiler: C:\VulkanSDK\1.4.370.0\Bin\dxc.exe
+SHADER MainCs : PASS
+SHADER MainVs : PASS
+SHADER MainPs : PASS
+SHADER CubeVs : PASS
+SHADER CubePs : PASS
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Borealis.Vulkan -> [LOCAL TEST FOLDER]\build\Borealis.Vulkan.dll
+  KeplerProbe -> [LOCAL TEST FOLDER]\build\KeplerProbe.dll
+
+Build succeeded.
+    0 Warning(s)
+    0 Error(s)
+
+Time Elapsed 00:00:00.32
+BUILD RESULT: PASS
+s&box Kepler Alpha 4 - Borealis.Vulkan classic graphics and compute probe
+2026-12-17T09:16:31.9460940Z
+Adapter: NVIDIA GeForce GT 750M (Vulkan 1.2.175)
+PCI: 10DE:0FE4, API 1.2.175
+Validation layer: True; bindless storage: 4096
+BOREALIS DEVICE INITIALIZATION: PASS
+BOREALIS COMPUTE PIPELINE: PASS
+Bindless storage slot: 1
+BOREALIS DISPATCH AND WAIT: PASS
+Pixel mismatches: 0/4096
+First pixel RGBA: 0,255,255,255
+COMPUTE REGRESSION: PASS
+CLASSIC GRAPHICS PIPELINES: PASS
+Texture slot 6; sampler slot 1
+CLASSIC RENDER PASSES + FRAMEBUFFER RETIREMENT: PASS
+Background mismatches: 0/3072
+Textured + depth rejection mismatches: 0/512
+Blended + preserve mismatches: 0/512
+GRAPHICS RESULT: PASS
+Validation active: True; errors: 0
+ALPHA 4 OVERALL: PASS
+Alpha 4 regression exit code: 0
+Starting real-time Vulkan window; press F1/F2 to change render resolution, Esc to finish.
+s&box Kepler Alpha 5 window test; smoke=True; validation enabled (sync=True)
+Adapter: NVIDIA GeForce GT 750M (Vulkan 1.2.175); PCI 10DE:0FE4; validation=True
+WIN32 SWAPCHAIN CREATED: 1280x648; BGRA8Unorm; Fifo; 2 images
+CUBE GRAPHICS PIPELINE: PASS; vertices=24; indices=36; texture=4
+RENDER RESOLUTION: 1280x720
+CAPTURE 1280x720: nonblack=60295/921600; shades=4; opaque=921600; centerLit=True; cornerBlack=True
+CUBE CAPTURE 720p: PASS
+FPS 43.9 | mean frame work 21.93 ms | max 275.26 ms | 1280x720 -> 1280x648 | VRAM 68.9/3446.5 MiB (driver) | allocator 7.9/52.5 MiB | accepted 44 | validation errors 0
+RENDER RESOLUTION: 1920x1080
+CAPTURE 1920x1080: nonblack=143299/2073600; shades=6; opaque=2073600; centerLit=True; cornerBlack=True
+CUBE CAPTURE 1080p: PASS
+FPS 58.4 | mean frame work 16.31 ms | max 53.96 ms | 1920x1080 -> 1280x648 | VRAM 78.3/3446.5 MiB (driver) | allocator 17.3/69.8 MiB | accepted 103 | validation errors 0
+PRESENTATION SUMMARY: accepted=120; out-of-date=0; empty=0; 720p=60; 1080p=60; resize=0; total=120
+Validation active: True; errors: 0
+ALPHA 5 WINDOW RESULT: PASS
+Window probe exit code: 0
+ALPHA 5 SUITE RESULT: PASS

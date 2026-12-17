@@ -1,0 +1,651 @@
+--- Alpha4/engine/Borealis.Vulkan/Device.Resources.cs
++++ Alpha5/engine/Borealis.Vulkan/Device.Resources.cs
+@@ -578,6 +578,15 @@
+ 		VkFormatProperties properties;
+ 		Instance.vkGetPhysicalDeviceFormatProperties( PhysicalDevice, ResolveFormat( format ), &properties );
+ 		return (properties.optimalTilingFeatures & Bindings.Vk.FormatFeatureBlitDst) != 0;
++	}
++
++	/// <summary>Whether this format may be the source of an optimal-tiling image blit.</summary>
++	public bool SupportsBlitFrom(Format format)
++	{
++		if (format == Format.Unknown) return false;
++		VkFormatProperties properties;
++		Instance.vkGetPhysicalDeviceFormatProperties(PhysicalDevice, ResolveFormat(format), &properties);
++		return (properties.optimalTilingFeatures & 0x400u) != 0; // VK_FORMAT_FEATURE_BLIT_SRC_BIT
+ 	}
+ 
+ 	/// <summary>The Vulkan format a <see cref="Format"/> is created as here (D24S8 may become D32S8).</summary>
+--- Alpha4/engine/Borealis.Vulkan/Device.cs
++++ Alpha5/engine/Borealis.Vulkan/Device.cs
+@@ -85,8 +85,8 @@
+ 	Device( DeviceOptions options )
+ 	{
+ 		KeplerComputeProbe = options.KeplerComputeProbe;
+-		if ( KeplerComputeProbe && (options.Presentation || options.MeshShaders || options.PipelineLibraries) )
+-			throw new ArgumentException( "Alpha 4 requires headless operation with mesh shaders and pipeline libraries disabled" );
++		if ( KeplerComputeProbe && (options.MeshShaders || options.PipelineLibraries) )
++			throw new ArgumentException( "Alpha 5 requires mesh shaders and pipeline libraries disabled" );
+ 		Profiler = options.Profiler;
+ 		using var timing = Enter( "Device" );
+ 
+@@ -758,6 +758,8 @@
+ 
+ 		var extensions = new List<string>();
+ 		if ( KeplerComputeProbe ) extensions.AddRange( KeplerExtensions );
++		if ( KeplerComputeProbe && options.Presentation && !deviceExtensions.Contains( "VK_KHR_swapchain" ) )
++			throw new GpuException( "Kepler presentation requires VK_KHR_swapchain" );
+ 		if ( options.Presentation && deviceExtensions.Contains( "VK_KHR_swapchain" ) ) extensions.Add( "VK_KHR_swapchain" );
+ 		if ( countersPrepared ) AddCounterExtensions( extensions );
+ 
+@@ -1003,6 +1005,9 @@
+ 		return string.Join( ", ", heaps );
+ 	}
+ 
++	/// <summary>Whether device-local memory usage is sampled from VK_EXT_memory_budget rather than allocator estimates.</summary>
++	public bool HasDriverMemoryBudget => memoryBudget;
++
+ 	/// <summary>
+ 	/// The largest device-local heap: how much of it this process uses (every device it has) and the budget the OS gives
+ 	/// it, with VK_EXT_memory_budget; without it, nothing used and the heap's size.
+--- Alpha4/engine/Borealis.Vulkan/DeviceOptions.cs
++++ Alpha5/engine/Borealis.Vulkan/DeviceOptions.cs
+@@ -5,7 +5,7 @@
+ /// </summary>
+ public sealed class DeviceOptions
+ {
+-	/// <summary>Alpha 4 headless experiment for PCI 10DE:0FE4; Vulkan 1.2 limited graphics and compute. Never enable for the game.</summary>
++	/// <summary>Alpha 5 experiment for PCI 10DE:0FE4; Vulkan 1.2 limited graphics, compute and Win32 presentation. Never enable for the game.</summary>
+ 	public bool KeplerComputeProbe { get; init; }
+ 
+ 	/// <summary>
+--- Alpha4/engine/Borealis.Vulkan/SwapChain.cs
++++ Alpha5/engine/Borealis.Vulkan/SwapChain.cs
+@@ -96,6 +96,13 @@
+ 	/// <summary>Calls to <see cref="Present"/> that require a fallback clear because no work was submitted for the image.</summary>
+ 	public int PresentsWithoutSubmit { get; private set; }
+ 
++	/// <summary>Present calls accepted by Vulkan, including suboptimal results.</summary>
++	public long AcceptedPresents { get; private set; }
++
++	/// <summary>Presentation calls returning VK_ERROR_OUT_OF_DATE_KHR.</summary>
++	public long OutOfDatePresents { get; private set; }
++
++
+ 	/// <summary>Number of submissions that name the same acquired image again.</summary>
+ 	public int RepeatedSubmits { get; internal set; }
+ 	internal ulong AcquireSemaphoreHandle => acquireSemaphores[acquireSlot].Handle;
+@@ -276,6 +283,13 @@
+ 		if ( caps.maxImageCount != 0 ) count = Math.Min( count, caps.maxImageCount );
+ 
+ 		var usage = Bindings.Vk.ImageColorAttachment | (caps.supportedUsageFlags & (Bindings.Vk.ImageTransferDst | Bindings.Vk.ImageTransferSrc));
++		if ( device.KeplerComputeProbe )
++		{
++			if ( (usage & Bindings.Vk.ImageTransferDst) == 0 )
++				throw new GpuException("Kepler requires swapchain transfer-destination usage");
++			if ( !device.SupportsBlitInto(Formats.FromVk(chosen.format)) )
++				throw new GpuException($"Kepler cannot blit into swapchain format {chosen.format}");
++		}
+ 		var old = swapchain;
+ 		var create = new VkSwapchainCreateInfoKHR
+ 		{
+@@ -508,10 +522,19 @@
+ 			var list = device.BeginCommandList( QueueType.Graphics, "Present without a frame" );
+ 			try
+ 			{
+-				list.Barrier( TextureBarrier.Transition( Current, ImageLayout.Undefined, ImageLayout.ColorTarget, PipelineStage.ColorTargetOutput, MemoryAccess.None, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite ) );
++				if (device.KeplerComputeProbe)
++				{
++					list.Barrier(TextureBarrier.Transition(Current, ImageLayout.Undefined, ImageLayout.CopyDestination, PipelineStage.AllCommands, MemoryAccess.None, PipelineStage.Transfer, MemoryAccess.TransferWrite));
++					list.ClearTexture(Current, new System.Numerics.Vector4(0,0,0,1));
++					list.Barrier(TextureBarrier.Transition(Current, ImageLayout.CopyDestination, ImageLayout.Present, PipelineStage.Transfer, MemoryAccess.TransferWrite, PipelineStage.BottomOfPipe, MemoryAccess.None));
++				}
++				else
++				{
++					list.Barrier( TextureBarrier.Transition( Current, ImageLayout.Undefined, ImageLayout.ColorTarget, PipelineStage.ColorTargetOutput, MemoryAccess.None, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite ) );
+ 				list.BeginRendering( [ColorTarget.Of( Current, new System.Numerics.Vector4( 0, 0, 0, 1 ) )] );
+ 				list.EndRendering();
+ 				list.Barrier( TextureBarrier.Transition( Current, ImageLayout.ColorTarget, ImageLayout.Present, PipelineStage.ColorTargetOutput, MemoryAccess.ColorTargetWrite, PipelineStage.BottomOfPipe, MemoryAccess.None ) );
++				}
+ 			}
+ 			catch
+ 			{
+@@ -673,6 +696,8 @@
+ 		}
+ 
+ 		device.RememberEvent( "presented image, result*16+image:", (int)result * 16 + index );
++		if (result == VkResult.Success || result == VkResult.Suboptimal) AcceptedPresents++;
++		if (result == VkResult.ErrorOutOfDate) OutOfDatePresents++;
+ 		if ( result is VkResult.ErrorOutOfDate or VkResult.Suboptimal ) outOfDate = true;
+ 		else device.Check( result, "vkQueuePresentKHR" );
+ 	}
+--- Alpha4/engine/Launcher/KeplerProbe/CubeScene.cs
++++ Alpha5/engine/Launcher/KeplerProbe/CubeScene.cs
+@@ -0,0 +1,93 @@
++using Borealis.Vulkan;
++using System.Numerics;
++using System.Runtime.InteropServices;
++
++internal sealed class CubeScene : IDisposable
++{
++    [StructLayout(LayoutKind.Sequential)]
++    struct Vertex
++    {
++        public Vector3 Position,Normal;
++        public Vector2 UV;
++        public Vertex(Vector3 p,Vector3 n,Vector2 uv) { Position=p; Normal=n; UV=uv; }
++    }
++    [StructLayout(LayoutKind.Sequential)]
++    struct Constants
++    {
++        public Matrix4x4 Mvp;
++        public Vector4 Row0,Row1,Row2;
++        public uint Texture,Sampler;
++        public Vector2 Pad;
++    }
++    readonly Device device;
++    readonly ShaderHandle vs,ps;
++    readonly PipelineHandle pipeline;
++    readonly BufferHandle vb,ib;
++    readonly TextureHandle texture;
++    readonly SamplerHandle sampler;
++    bool disposed;
++
++    internal CubeScene(Device device,string vsPath,string psPath)
++    {
++        this.device=device;
++        if(Marshal.SizeOf<Vertex>()!=32 || Marshal.SizeOf<Constants>()!=128) throw new Exception("Cube vertex/push ABI mismatch");
++        vs=device.CreateShader(File.ReadAllBytes(vsPath),"Cube vertex");
++        ps=device.CreateShader(File.ReadAllBytes(psPath),"Cube fragment");
++        pipeline=device.CreateGraphicsPipeline(new GraphicsPipelineInfo {
++            VertexShader=vs,VertexEntry="CubeVs",FragmentShader=ps,FragmentEntry="CubePs",
++            VertexBuffers=[new VertexBufferLayout(32)],
++            Attributes=[new VertexAttribute(0,0,VertexFormat.Float3,0),new VertexAttribute(1,0,VertexFormat.Float3,12),new VertexAttribute(2,0,VertexFormat.Float2,24)],
++            Topology=PrimitiveTopology.TriangleList,CullMode=CullMode.None,
++            ColorFormats=[Format.RGBA8Unorm],DepthFormat=Format.D32Float,Samples=1,
++            DepthTest=true,DepthWrite=true,DepthCompare=CompareFunction.Less,Name="Alpha5 cube"
++        });
++        var vertices=new List<Vertex>(); var indices=new List<ushort>();
++        Vector3[] normals=[Vector3.UnitX,-Vector3.UnitX,Vector3.UnitY,-Vector3.UnitY,Vector3.UnitZ,-Vector3.UnitZ];
++        foreach(var n in normals)
++        {
++            var u=MathF.Abs(n.Y)>.5f?Vector3.UnitX:Vector3.Cross(Vector3.UnitY,n);
++            var v=Vector3.Cross(n,u);
++            ushort i=(ushort)vertices.Count;
++            vertices.Add(new((n-u-v)*.5f,n,new(0,1)));
++            vertices.Add(new((n+u-v)*.5f,n,new(1,1)));
++            vertices.Add(new((n+u+v)*.5f,n,new(1,0)));
++            vertices.Add(new((n-u+v)*.5f,n,new(0,0)));
++            indices.AddRange([i,(ushort)(i+1),(ushort)(i+2),i,(ushort)(i+2),(ushort)(i+3)]);
++        }
++        vb=device.CreateBuffer(new BufferInfo {Size=vertices.Count*32,Usage=BufferUsage.Vertex,Name="Cube vertices"});
++        ib=device.CreateBuffer(new BufferInfo {Size=indices.Count*2,Usage=BufferUsage.Index,Name="Cube indices"});
++        device.WriteBuffer<Vertex>(vb,vertices.ToArray()); device.WriteBuffer<ushort>(ib,indices.ToArray());
++        texture=device.CreateTexture(TextureInfo.Texture2D(128,128,Format.RGBA8Unorm,name:"Blue-orange checker"));
++        byte[] pixels=new byte[128*128*4];
++        for(int y=0;y<128;y++) for(int x=0;x<128;x++)
++        {
++            int i=(y*128+x)*4; bool light=((x/16+y/16)&1)==0;
++            pixels[i]=(byte)(light?40:240); pixels[i+1]=(byte)(light?185:125); pixels[i+2]=(byte)(light?245:30); pixels[i+3]=255;
++        }
++        device.WriteTexture(texture,pixels);
++        sampler=device.CreateSampler(SamplerInfo.Point());
++        Console.WriteLine($"CUBE GRAPHICS PIPELINE: PASS; vertices={vertices.Count}; indices={indices.Count}; texture={device.BindlessIndex(texture)}");
++    }
++
++    internal void Draw(CommandList list,TextureHandle color,TextureHandle depth,int width,int height,float angle,float yaw,float pitch,float distance)
++    {
++        var world=Matrix4x4.CreateRotationX(angle*.55f)*Matrix4x4.CreateRotationY(angle);
++        var eye=new Vector3(MathF.Sin(yaw)*MathF.Cos(pitch),MathF.Sin(pitch),MathF.Cos(yaw)*MathF.Cos(pitch))*distance;
++        var view=Matrix4x4.CreateLookAt(eye,Vector3.Zero,Vector3.UnitY);
++        var projection=Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI/3,width/(float)height,.1f,100f);
++        list.BeginRendering([ColorTarget.Of(color,new Vector4(0,0,0,1))],DepthTarget.Of(depth,1));
++        list.SetPipeline(pipeline); list.SetVertexBuffer(0,vb); list.SetIndexBuffer(ib,IndexFormat.UInt16);
++        list.PushConstants(new Constants {
++            Mvp=world*view*projection,
++            Row0=new(world.M11,world.M12,world.M13,0),Row1=new(world.M21,world.M22,world.M23,0),Row2=new(world.M31,world.M32,world.M33,0),
++            Texture=(uint)device.BindlessIndex(texture),Sampler=(uint)device.SamplerIndex(sampler),Pad=default
++        });
++        list.DrawIndexed(36); list.EndRendering();
++    }
++    public void Dispose()
++    {
++        if(disposed) return; disposed=true;
++        device.Destroy(pipeline); device.Destroy(vs); device.Destroy(ps);
++        device.Destroy(vb); device.Destroy(ib); device.Destroy(texture); device.Destroy(sampler);
++    }
++}
+--- Alpha4/engine/Launcher/KeplerProbe/KeplerCube.hlsl
++++ Alpha5/engine/Launcher/KeplerProbe/KeplerCube.hlsl
+@@ -0,0 +1,34 @@
++// Native Borealis bindless shader, Vulkan 1.2 / full precision.
++[[vk::binding(62,4)]] Texture2D<float4> Images[];
++[[vk::binding(29,4)]] SamplerState Samplers[];
++struct Params {
++    float4x4 ObjectToClip;
++    float4 NormalRows[3];
++    uint TextureIndex;
++    uint SamplerIndex;
++    float2 Pad;
++};
++[[vk::push_constant]] Params P;
++struct Input {
++    [[vk::location(0)]] float3 Position : POSITION;
++    [[vk::location(1)]] float3 Normal : NORMAL;
++    [[vk::location(2)]] float2 UV : TEXCOORD0;
++};
++struct Varyings {
++    float4 Position : SV_Position;
++    [[vk::location(0)]] float3 Normal : NORMAL;
++    [[vk::location(1)]] float2 UV : TEXCOORD0;
++};
++Varyings CubeVs(Input v) {
++    Varyings o;
++    // Same row-vector C# matrix convention as upstream Borealis sample.
++    o.Position=mul(P.ObjectToClip,float4(v.Position,1));
++    o.Normal=v.Normal.x*P.NormalRows[0].xyz+v.Normal.y*P.NormalRows[1].xyz+v.Normal.z*P.NormalRows[2].xyz;
++    o.UV=v.UV;
++    return o;
++}
++float4 CubePs(Varyings v) : SV_Target0 {
++    float3 c=Images[P.TextureIndex].SampleLevel(Samplers[P.SamplerIndex],v.UV,0).rgb;
++    float light=0.28+0.72*saturate(dot(normalize(v.Normal),normalize(float3(.4,.8,1))));
++    return float4(c*light,1);
++}
+--- Alpha4/engine/Launcher/KeplerProbe/Program.cs
++++ Alpha5/engine/Launcher/KeplerProbe/Program.cs
+@@ -8,6 +8,7 @@
+     struct Constants { public uint Index, Width, Height, Pad; }
+     static int Main(string[] args)
+     {
++        if(args.Length>0 && args[0]=="--window") return WindowProbe.Run(args);
+         Console.WriteLine("s&box Kepler Alpha 4 - Borealis.Vulkan classic graphics and compute probe");
+         Console.WriteLine(DateTime.UtcNow.ToString("O"));
+         int errors = 0;
+--- Alpha4/engine/Launcher/KeplerProbe/Win32Window.cs
++++ Alpha5/engine/Launcher/KeplerProbe/Win32Window.cs
+@@ -0,0 +1,143 @@
++using System.ComponentModel;
++using System.Runtime.InteropServices;
++
++// No SDL, WinForms, native plugin, or game process dependency.
++internal sealed class Win32Window : IDisposable
++{
++    private const uint OverlappedWindow=0x00CF0000, Visible=0x10000000, Popup=0x80000000;
++    private const uint WmClose=0x0010, WmDestroy=0x0002, WmKeyDown=0x0100, WmQuit=0x0012;
++    private readonly string className="SboxKeplerAlpha5_"+Guid.NewGuid().ToString("N");
++    private readonly WindowProc callback;
++    private readonly Queue<int> keys=new();
++    private bool registered, fullscreen;
++    private Rect saved;
++    internal nint Handle { get; private set; }
++    internal nint Instance { get; }
++    internal bool Closed { get; private set; }
++
++    internal Win32Window(int width,int height)
++    {
++        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
++            throw new PlatformNotSupportedException("Alpha 5 requires Windows x64");
++        SetProcessDPIAware();
++        Instance=GetModuleHandleW(null);
++        callback=OnMessage;
++        var wc=new WndClass {
++            Size=(uint)Marshal.SizeOf<WndClass>(), Instance=Instance, Proc=callback,
++            Cursor=LoadCursorW(0,(nint)32512), ClassName=className
++        };
++        if (RegisterClassExW(ref wc)==0) throw Error("RegisterClassExW");
++        registered=true;
++        try
++        {
++            width=Math.Clamp(width,320,Math.Max(320,GetSystemMetrics(0)-80));
++            height=Math.Clamp(height,240,Math.Max(240,GetSystemMetrics(1)-120));
++            var rect=new Rect { Right=width, Bottom=height };
++            if (!AdjustWindowRectEx(ref rect,OverlappedWindow,false,0)) throw Error("AdjustWindowRectEx");
++            Handle=CreateWindowExW(0,className,"s&box Kepler Alpha 5 - starting",
++                OverlappedWindow|Visible, (GetSystemMetrics(0)-(rect.Right-rect.Left))/2,
++                (GetSystemMetrics(1)-(rect.Bottom-rect.Top))/2, rect.Right-rect.Left,rect.Bottom-rect.Top,
++                0,0,Instance,0);
++            if(Handle==0) throw Error("CreateWindowExW");
++            ShowWindow(Handle,5);
++        }
++        catch { Dispose(); throw; }
++    }
++    internal (int Width,int Height) ClientSize
++    {
++        get
++        {
++            if(Handle==0 || IsIconic(Handle)) return (0,0);
++            if(!GetClientRect(Handle,out var r)) throw Error("GetClientRect");
++            return (Math.Max(0,r.Right-r.Left),Math.Max(0,r.Bottom-r.Top));
++        }
++    }
++    internal void Pump()
++    {
++        while(PeekMessageW(out var msg,0,0,0,1))
++        {
++            if(msg.Id==WmQuit) { Closed=true; continue; }
++            TranslateMessage(ref msg); DispatchMessageW(ref msg);
++        }
++    }
++    internal bool TryKey(out int key)=>keys.TryDequeue(out key);
++    internal bool Down(int key)=>GetForegroundWindow()==Handle && (GetAsyncKeyState(key)&0x8000)!=0;
++    internal void Title(string title)=>SetWindowTextW(Handle,title);
++    internal void RequestClose()=>Closed=true;
++
++    internal void ToggleFullscreen()
++    {
++        const uint flags=0x0020|0x0004|0x0010; // FRAMECHANGED, NOZORDER, NOACTIVATE
++        if(!fullscreen)
++        {
++            if(!GetWindowRect(Handle,out saved)) throw Error("GetWindowRect");
++            var monitor=new MonitorInfo { Size=(uint)Marshal.SizeOf<MonitorInfo>() };
++            if(!GetMonitorInfoW(MonitorFromWindow(Handle,2),ref monitor)) throw Error("GetMonitorInfoW");
++            SetWindowLongPtrW(Handle,-16,(nint)(long)(Popup|Visible));
++            var r=monitor.Monitor;
++            if(!SetWindowPos(Handle,0,r.Left,r.Top,r.Right-r.Left,r.Bottom-r.Top,flags)) throw Error("SetWindowPos");
++        }
++        else
++        {
++            SetWindowLongPtrW(Handle,-16,(nint)(long)(OverlappedWindow|Visible));
++            if(!SetWindowPos(Handle,0,saved.Left,saved.Top,saved.Right-saved.Left,saved.Bottom-saved.Top,flags))
++                throw Error("SetWindowPos restore");
++        }
++        fullscreen=!fullscreen;
++    }
++    private nint OnMessage(nint hwnd,uint msg,nuint wParam,nint lParam)
++    {
++        if(msg==WmClose || msg==WmDestroy) { Closed=true; return 0; }
++        if(msg==WmKeyDown && ((long)lParam & (1L<<30))==0) keys.Enqueue((int)wParam);
++        return DefWindowProcW(hwnd,msg,wParam,lParam);
++    }
++    public void Dispose()
++    {
++        if(Handle!=0) { DestroyWindow(Handle); Handle=0; }
++        if(registered) { UnregisterClassW(className,Instance); registered=false; }
++        GC.KeepAlive(callback);
++    }
++    static Win32Exception Error(string name)=>new(Marshal.GetLastWin32Error(),name);
++
++    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
++    private delegate nint WindowProc(nint hwnd,uint msg,nuint wParam,nint lParam);
++    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
++    private struct WndClass
++    {
++        public uint Size,Style;
++        [MarshalAs(UnmanagedType.FunctionPtr)] public WindowProc Proc;
++        public int ClassExtra,WindowExtra;
++        public nint Instance,Icon,Cursor,Background;
++        [MarshalAs(UnmanagedType.LPWStr)] public string MenuName;
++        [MarshalAs(UnmanagedType.LPWStr)] public string ClassName;
++        public nint IconSmall;
++    }
++    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left,Top,Right,Bottom; }
++    [StructLayout(LayoutKind.Sequential)] private struct Point {public int X,Y;}
++    [StructLayout(LayoutKind.Sequential)] private struct Message {public nint Hwnd; public uint Id; public nuint WParam; public nint LParam; public uint Time; public Point Pt; public uint Private;}
++    [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo {public uint Size; public Rect Monitor,Work; public uint Flags;}
++    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)] static extern nint GetModuleHandleW(string name);
++    [DllImport("user32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)] static extern ushort RegisterClassExW(ref WndClass wc);
++    [DllImport("user32.dll",ExactSpelling=true,CharSet=CharSet.Unicode)] static extern bool UnregisterClassW(string cls,nint inst);
++    [DllImport("user32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)] static extern nint CreateWindowExW(uint ex,string cls,string title,uint style,int x,int y,int w,int h,nint parent,nint menu,nint inst,nint param);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern bool DestroyWindow(nint hwnd);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern bool ShowWindow(nint hwnd,int command);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern bool SetProcessDPIAware();
++    [DllImport("user32.dll",ExactSpelling=true)] static extern nint LoadCursorW(nint inst,nint cursor);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern int GetSystemMetrics(int index);
++    [DllImport("user32.dll",ExactSpelling=true,SetLastError=true)] static extern bool AdjustWindowRectEx(ref Rect r,uint style,bool menu,uint ex);
++    [DllImport("user32.dll",ExactSpelling=true,SetLastError=true)] static extern bool GetClientRect(nint hwnd,out Rect r);
++    [DllImport("user32.dll",ExactSpelling=true,SetLastError=true)] static extern bool GetWindowRect(nint hwnd,out Rect r);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern bool IsIconic(nint hwnd);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern bool PeekMessageW(out Message msg,nint hwnd,uint min,uint max,uint remove);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern bool TranslateMessage(ref Message msg);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern nint DispatchMessageW(ref Message msg);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern nint DefWindowProcW(nint hwnd,uint msg,nuint wp,nint lp);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern short GetAsyncKeyState(int key);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern nint GetForegroundWindow();
++    [DllImport("user32.dll",ExactSpelling=true,CharSet=CharSet.Unicode)] static extern bool SetWindowTextW(nint hwnd,string text);
++    [DllImport("user32.dll",ExactSpelling=true)] static extern nint MonitorFromWindow(nint hwnd,uint flags);
++    [DllImport("user32.dll",ExactSpelling=true,SetLastError=true)] static extern bool GetMonitorInfoW(nint monitor,ref MonitorInfo info);
++    [DllImport("user32.dll",ExactSpelling=true,SetLastError=true)] static extern nint SetWindowLongPtrW(nint hwnd,int index,nint value);
++    [DllImport("user32.dll",ExactSpelling=true,SetLastError=true)] static extern bool SetWindowPos(nint hwnd,nint after,int x,int y,int w,int h,uint flags);
++}
+--- Alpha4/engine/Launcher/KeplerProbe/WindowProbe.cs
++++ Alpha5/engine/Launcher/KeplerProbe/WindowProbe.cs
+@@ -0,0 +1,238 @@
++using Borealis.Vulkan;
++using System.Diagnostics;
++using System.Numerics;
++using System.Threading;
++
++internal static class WindowProbe
++{
++    static int errors;
++    static double MiB(long b)=>b/1048576.0;
++    // The explicit offscreen RGBA8 target remains the Alpha 4 render-pass format.
++    // Swapchain formats are handled by a checked transfer blit rather than assuming RGBA.
++    internal static int Run(string[] args)
++    {
++        errors=0;
++        if(args.Length<4) { Console.WriteLine("Usage: --window cube.vs.spv cube.ps.spv output-directory [--smoke]"); return 3; }
++        bool smoke=args.Contains("--smoke");
++        bool immediate=args.Contains("--immediate");
++        bool noSyncValidation=args.Contains("--no-sync-validation");
++        Console.WriteLine($"s&box Kepler Alpha 5 window test; smoke={smoke}; validation enabled (sync={!noSyncValidation})");
++        try
++        {
++            using var window=new Win32Window(1280,720);
++            using var device=Device.Create(new DeviceOptions {
++                ApplicationName="s&box Kepler Alpha 5",
++                KeplerComputeProbe=true,Presentation=true,MeshShaders=false,PipelineLibraries=false,
++                PreferredAdapter="GT 750M",FramesInFlight=1,GpuCounters=null,
++                Validation=true,SynchronizationValidation=!noSyncValidation,
++                InstanceExtensions=["VK_KHR_surface","VK_KHR_win32_surface"],
++                Message=m=> {
++                    Console.WriteLine($"[{m.Severity}] {m.Id}: {m.Text}");
++                    if(m.Severity==MessageSeverity.Error) Interlocked.Increment(ref errors);
++                }
++            });
++            Console.WriteLine($"Adapter: {device.Adapter}; PCI {device.Adapter.VendorId:X4}:{device.Adapter.DeviceId:X4}; validation={device.ValidationEnabled}");
++            if(!device.SupportsBlitFrom(Format.RGBA8Unorm)) throw new Exception("RGBA8 blit-source format not supported");
++            if(!device.Supports(Format.D32Float,TextureUsage.DepthTarget)) throw new Exception("D32 depth target not supported");
++            var client=window.ClientSize;
++            using var chain=device.CreateSwapChain(new SwapChainInfo {
++                Surface=SurfaceSource.Win32(window.Instance,window.Handle), Width=client.Width,Height=client.Height,
++                PresentMode=immediate?PresentMode.Immediate:PresentMode.Fifo,Linear=true,ImageCount=2
++            });
++            Console.WriteLine($"WIN32 SWAPCHAIN CREATED: {chain.Width}x{chain.Height}; {chain.Format}; {chain.PresentMode}; {chain.ImageCount} images");
++            using var cube=new CubeScene(device,args[1],args[2]);
++            var output=Path.GetFullPath(args[3]); Directory.CreateDirectory(output);
++            TextureHandle color=default,depth=default;
++            int width=0,height=0,wantedHeight=720;
++            bool rendered=false,paused=false;
++            float yaw=.55f,pitch=.35f,distance=3.2f,angle=.45f;
++            int frames720=0,frames1080=0,frames=0,resizeCount=0;
++            var verified=new Dictionary<int,bool>();
++            var timer=Stopwatch.StartNew(); double last=0,reportStart=0;
++            int reportFrames=0;
++            double sumMs=0,maxMs=0;
++            int lastClientWidth=client.Width,lastClientHeight=client.Height;
++            var depthStages=PipelineStage.EarlyFragmentTests|PipelineStage.LateFragmentTests;
++            var depthAccess=MemoryAccess.DepthTargetRead|MemoryAccess.DepthTargetWrite;
++            try
++            {
++                while(!window.Closed)
++                {
++                    if(smoke && timer.Elapsed.TotalSeconds>180) { Console.WriteLine("SMOKE TIMEOUT"); break; }
++                    window.Pump();
++                    while(window.TryKey(out int key))
++                    {
++                        if(key==27) window.RequestClose();
++                        else if(key==0x70 || key=='1') wantedHeight=720;
++                        else if(key==0x71 || key=='2') wantedHeight=1080;
++                        else if(key==0x7A) window.ToggleFullscreen();
++                        else if(key==' ') paused=!paused;
++                        else if(key=='R') {yaw=.55f;pitch=.35f;distance=3.2f;angle=.45f;}
++                        else if(key=='V') chain.SetPresentMode(chain.PresentMode==PresentMode.Fifo?PresentMode.Immediate:PresentMode.Fifo);
++                    }
++                    if(window.Closed) break;
++                    if(device.IsLost) throw new Exception("Vulkan device lost");
++                    client=window.ClientSize;
++                    if(client.Width==0 || client.Height==0) { Thread.Sleep(30); last=timer.Elapsed.TotalSeconds; continue; }
++                    if(client.Width!=lastClientWidth || client.Height!=lastClientHeight)
++                    {
++                        chain.Resize(client.Width,client.Height);
++                        lastClientWidth=client.Width; lastClientHeight=client.Height; resizeCount++;
++                        Console.WriteLine($"WINDOW RESIZE: {chain.Width}x{chain.Height}, format {chain.Format}");
++                    }
++                    if(height!=wantedHeight)
++                    {
++                        device.WaitIdle();
++                        if(color.IsValid) device.Destroy(color);
++                        if(depth.IsValid) device.Destroy(depth);
++                        height=wantedHeight; width=height==720?1280:1920;
++                        color=device.CreateTexture(TextureInfo.RenderTarget(width,height,Format.RGBA8Unorm,name:"Alpha5 color"));
++                        depth=device.CreateTexture(TextureInfo.RenderTarget(width,height,Format.D32Float,name:"Alpha5 depth"));
++                        rendered=false;
++                        Console.WriteLine($"RENDER RESOLUTION: {width}x{height}");
++                    }
++                    double now=timer.Elapsed.TotalSeconds;
++                    float dt=(float)Math.Clamp(now-last,0,.1); last=now;
++                    if(window.Down('A') || window.Down(0x25)) yaw-=dt*1.3f;
++                    if(window.Down('D') || window.Down(0x27)) yaw+=dt*1.3f;
++                    if(window.Down(0x26)) pitch+=dt;
++                    if(window.Down(0x28)) pitch-=dt;
++                    if(window.Down('W')) distance-=dt*1.7f;
++                    if(window.Down('S')) distance+=dt*1.7f;
++                    pitch=Math.Clamp(pitch,-1.3f,1.3f); distance=Math.Clamp(distance,1.6f,8f);
++                    if(!paused) angle+=dt*.75f;
++
++                    var frameStart=timer.Elapsed.TotalSeconds;
++                    device.BeginFrame();
++                    if(!chain.Acquire(out var image)) { Thread.Sleep(10); continue; }
++                    // One capture per resolution, for geometry sanity checking (not a pixel-perfect oracle).
++                    bool capture=!verified.ContainsKey(height);
++                    BufferHandle readback=default;
++                    if(capture) readback=device.CreateBuffer(new BufferInfo {
++                        Size=(long)width*height*4, Memory=MemoryLocation.Readback,Name="Alpha5 capture"
++                    });
++                    var list=device.BeginCommandList(QueueType.Graphics,"Alpha5 frame");
++                    try
++                    {
++                        list.Barrier(TextureBarrier.Transition(color,rendered?ImageLayout.CopySource:ImageLayout.Undefined,ImageLayout.ColorTarget,
++                            rendered?PipelineStage.Transfer:PipelineStage.AllCommands,rendered?MemoryAccess.TransferRead:MemoryAccess.None,
++                            PipelineStage.ColorTargetOutput,MemoryAccess.ColorTargetWrite));
++                        list.Barrier(TextureBarrier.Transition(depth,rendered?ImageLayout.DepthTarget:ImageLayout.Undefined,ImageLayout.DepthTarget,
++                            rendered?depthStages:PipelineStage.AllCommands,rendered?depthAccess:MemoryAccess.None,depthStages,depthAccess));
++                        cube.Draw(list,color,depth,width,height,angle,yaw,pitch,distance);
++                        list.Barrier(TextureBarrier.Transition(color,ImageLayout.ColorTarget,ImageLayout.CopySource,
++                            PipelineStage.ColorTargetOutput,MemoryAccess.ColorTargetWrite,PipelineStage.Transfer,MemoryAccess.TransferRead));
++                        if(capture) list.CopyTextureToBuffer(color,0,0,readback);
++                        list.Barrier(TextureBarrier.Transition(image,ImageLayout.Undefined,ImageLayout.CopyDestination,
++                            PipelineStage.AllCommands,MemoryAccess.None,PipelineStage.Transfer,MemoryAccess.TransferWrite));
++                        // Fit the viewport preserving aspect ratio; clear letterbox bars if needed.
++                        int dstW=chain.Width,dstH=chain.Height;
++                        int fitW=Math.Min(dstW,(int)((long)dstH*width/height));
++                        int fitH=Math.Min(dstH,(int)((long)dstW*height/width));
++                        fitW=Math.Max(1,fitW); fitH=Math.Max(1,fitH);
++                        if(fitW!=dstW || fitH!=dstH)
++                        {
++                            list.ClearTexture(image,new Vector4(0,0,0,1));
++                            list.Barrier(TextureBarrier.Transition(image,ImageLayout.CopyDestination,ImageLayout.CopyDestination,
++                                PipelineStage.Transfer,MemoryAccess.TransferWrite,PipelineStage.Transfer,MemoryAccess.TransferWrite));
++                        }
++                        list.Blit(color,(0,0,width,height),image,((dstW-fitW)/2,(dstH-fitH)/2,fitW,fitH),Filter.Nearest);
++                        list.Barrier(TextureBarrier.Transition(image,ImageLayout.CopyDestination,ImageLayout.Present,
++                            PipelineStage.Transfer,MemoryAccess.TransferWrite,PipelineStage.BottomOfPipe,MemoryAccess.None));
++                        if(capture) list.Barrier(new BufferBarrier {Buffer=readback,SourceStage=PipelineStage.Transfer,
++                            SourceAccess=MemoryAccess.TransferWrite,DestinationStage=PipelineStage.Host,DestinationAccess=MemoryAccess.HostRead});
++                    }
++                    catch { list.Discard(); throw; }
++                    long before=chain.AcceptedPresents;
++                    var point=device.Submit(list,swapChain:chain);
++                    chain.Present();
++                    // Conservative Alpha 5 mode: retire the classic framebuffer before reusing its targets.
++                    device.Wait(point);
++                    if(!device.TryRecycle(list,point)) throw new Exception("Graphics list did not retire after GPU wait");
++                    rendered=true;
++                    if(capture)
++                    {
++                        var pixels=device.Map(readback);
++                        bool ok=SaveCapture(pixels,width,height,Path.Combine(output,$"Alpha5_{height}p.bmp"));
++                        verified[height]=ok;
++                        device.Destroy(readback);
++                        Console.WriteLine($"CUBE CAPTURE {height}p: {(ok?"PASS":"FAIL")}");
++                    }
++                    double ms=(timer.Elapsed.TotalSeconds-frameStart)*1000;
++                    if(chain.AcceptedPresents>before)
++                    {
++                        frames++; reportFrames++; sumMs+=ms; maxMs=Math.Max(maxMs,ms);
++                        if(height==720) frames720++; else frames1080++;
++                    }
++                    if(smoke && frames720>=60) wantedHeight=1080;
++                    if(smoke && frames1080>=60) break;
++                    double interval=timer.Elapsed.TotalSeconds-reportStart;
++                    if(interval>=1)
++                    {
++                        double fps=reportFrames/interval;
++                        var (used,budget)=device.DeviceLocalMemory();
++                        var (reserved,allocated)=device.MemoryUsage;
++                        string src=device.HasDriverMemoryBudget?"driver":"allocator estimate";
++                        window.Title($"s&box Kepler Alpha 5 | {height}p | {fps:F1} FPS | VRAM {MiB(used):F0}/{MiB(budget):F0} MiB ({src})");
++                        Console.WriteLine($"FPS {fps:F1} | mean frame work {(reportFrames>0?sumMs/reportFrames:0):F2} ms | max {maxMs:F2} ms | {width}x{height} -> {chain.Width}x{chain.Height} | VRAM {MiB(used):F1}/{MiB(budget):F1} MiB ({src}) | allocator {MiB(allocated):F1}/{MiB(reserved):F1} MiB | accepted {chain.AcceptedPresents} | validation errors {Volatile.Read(ref errors)}");
++                        reportFrames=0; sumMs=0; maxMs=0; reportStart=timer.Elapsed.TotalSeconds;
++                    }
++                }
++                device.WaitIdle();
++                Console.WriteLine($"PRESENTATION SUMMARY: accepted={chain.AcceptedPresents}; out-of-date={chain.OutOfDatePresents}; empty={chain.PresentsWithoutSubmit}; 720p={frames720}; 1080p={frames1080}; resize={resizeCount}; total={frames}");
++                bool tested=frames>0 && verified.Count>0 && verified.Values.All(v=>v);
++                if(smoke) tested &= frames720>=60 && frames1080>=60 && verified.ContainsKey(720) && verified.ContainsKey(1080);
++                bool valid=device.ValidationEnabled;
++                var fallback=chain.PresentsWithoutSubmit;
++                cube.Dispose(); chain.Dispose();
++                if(color.IsValid) {device.Destroy(color);color=default;}
++                if(depth.IsValid) {device.Destroy(depth);depth=default;}
++                device.Dispose();
++                int errorCount=Volatile.Read(ref errors);
++                Console.WriteLine($"Validation active: {valid}; errors: {errorCount}");
++                if(!valid) Console.WriteLine("WARNING: hardware result is not validation-layer verified");
++                bool pass=tested && errorCount==0 && fallback==0;
++                Console.WriteLine($"ALPHA 5 WINDOW RESULT: {(pass?"PASS":"FAIL")}");
++                return pass?0:2;
++            }
++            finally
++            {
++                if(color.IsValid) device.Destroy(color);
++                if(depth.IsValid) device.Destroy(depth);
++            }
++        }
++        catch(Exception ex)
++        {
++            Console.WriteLine(ex); Console.WriteLine("ALPHA 5 WINDOW RESULT: FAIL");
++            return 1;
++        }
++    }
++
++    static bool SaveCapture(ReadOnlySpan<byte> bytes,int width,int height,string file)
++    {
++        int nonblack=0,opaque=0; var shades=new HashSet<int>();
++        int count=width*height;
++        for(int i=0;i<bytes.Length;i+=4)
++        {
++            if(bytes[i+3]==255) opaque++;
++            int rgb=(bytes[i]<<16)|(bytes[i+1]<<8)|bytes[i+2];
++            if(rgb!=0) {nonblack++; shades.Add(rgb);}
++        }
++        int center=4*((height/2)*width+width/2);
++        bool centerLit=(bytes[center]|bytes[center+1]|bytes[center+2])!=0;
++        bool cornerBlack=(bytes[0]|bytes[1]|bytes[2])==0;
++        Console.WriteLine($"CAPTURE {width}x{height}: nonblack={nonblack}/{count}; shades={shades.Count}; opaque={opaque}; centerLit={centerLit}; cornerBlack={cornerBlack}");
++        // Top-down 24-bit BMP; rows in both supported widths are four-byte aligned.
++        using var writer=new BinaryWriter(File.Create(file));
++        writer.Write((ushort)0x4D42); writer.Write(54+count*3); writer.Write(0); writer.Write(54);
++        writer.Write(40);writer.Write(width);writer.Write(-height);writer.Write((ushort)1);writer.Write((ushort)24);
++        writer.Write(0);writer.Write(count*3);writer.Write(0);writer.Write(0);writer.Write(0);writer.Write(0);
++        var row=new byte[width*3];
++        for(int y=0;y<height;y++)
++        {
++            for(int x=0;x<width;x++) {int i=4*(y*width+x);int j=3*x;row[j]=bytes[i+2];row[j+1]=bytes[i+1];row[j+2]=bytes[i];}
++            writer.Write(row);
++        }
++        return nonblack>count/100 && nonblack<count*9/10 && opaque==count && shades.Count>=2 && centerLit && cornerBlack;
++    }
++}

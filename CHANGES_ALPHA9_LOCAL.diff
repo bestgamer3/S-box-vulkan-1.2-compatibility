@@ -1,0 +1,21 @@
+--- a/engine/Sandbox.Engine/Systems/Networking/Networking.cs
++++ b/engine/Sandbox.Engine/Systems/Networking/Networking.cs
+@@ -700,6 +700,18 @@
+ 		if ( token.IsCancellationRequested )
+ 			return false;
+ 
++		// Alpha 9 source equivalent of the guarded IL insertion; opt-in Sandbox only.
++		if ( !Application.IsEditor &&
++			Environment.GetEnvironmentVariable( "SBOX_KEPLER_LOCAL_SANDBOX" ) == "1" &&
++			Application.GameIdent == "facepunch.sandbox" )
++		{
++			MaxPlayers = 1;
++			IsDedicatedServer = false;
++			global::System.IO.File.AppendAllText( Environment.GetEnvironmentVariable( "SBOX_KEPLER_LOCAL_LOG" ),
++				"LOCAL HOST RETAINED: facepunch.sandbox; maxplayers=1; no Steam lobby or listen socket created. Player spawn not yet verified.\r\n" );
++			return true;
++		}
++
+ 		var socket = await SteamLobbySocket.Create( config );
+ 		if ( socket is null )
+ 		{

@@ -1,0 +1,7 @@
+User-provided Alpha 10 performance log summarized without private paths.
+720p Performance; FSR1 false; diagnostic false; cache false; CPU geometry false.
+1560 complete present intervals in 13 samples; weighted aggregate 26.9 FPS including all phases.
+Two warmer pipeline intervals produced 36.1 FPS weighted average, 32.8–40.09 FPS individual.
+Highest mixed-run sample 65.06 FPS, not guaranteed gameplay.
+Peak sampled device-local VRAM 903 MiB of 3446 MiB budget. Cumulative pipeline creation 2642.7 ms (133 pipelines). Long frame intervals observed, including loading/transition.
+No controlled A/B comparison or zero-validation claim. Alpha 11 renderer is unchanged.

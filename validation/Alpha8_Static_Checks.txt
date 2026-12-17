@@ -1,0 +1,13 @@
+PASS: actual logical-device feature governs scalar validator layout
+PASS: both native SPIRV tools get feature-dependent flag
+PASS: scalar/vector shape matches require same lane counts
+PASS: each vector lane is unpacked and original result reconstructed
+PASS: vector pack and scalar behavior preserved
+PASS: Vulkan 1.2 validation and Float16 capability guard remain
+PASS: both smoke fixtures run before patch
+PASS: GPU and CPU modes distinct
+PASS: CPU shortcut passes correct switch
+PASS: previous mandatory API and cache tests preserved
+PASS: new fixture exercises scalar-only layout and vector conversion
+PASS: project XML parsed
+LIMIT: static checks only; no Alpha 8 Windows build or hardware run.

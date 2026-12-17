@@ -1,0 +1,31 @@
+Alpha 6b supplied hardware log summary (not Alpha 7 validation)
+[2026-12-17T09:33:50.0625872Z pid=4232] DEVICE ENTRY: opt-in Vulkan 1.2 legacy device; presentation=True; assembly=[LOCAL TEST FOLDER]\bin\managed\Borealis.Vulkan.dll
+[2026-12-17T09:33:50.9986682Z pid=4232] ADAPTER: NVIDIA GeForce GT 750M 10DE:0FE4 Vulkan 1.2.175 driver 475.14.0.0
+[2026-12-17T09:33:51.0337104Z pid=4232] FEATURE shaderFloat16=False
+[2026-12-17T09:33:51.6222079Z pid=4232] LOGICAL DEVICE CREATED; validation=True
+[2026-12-17T09:33:52.0461195Z pid=4232] DEVICE SETUP COMPLETE
+Last recorded present: [2026-12-17T09:39:49.8972976Z pid=4232] PRESENT ACCEPTED #12720; validation errors=30
+Blocked invocations: 39906; variants: 22
+Validation error counts: {'VUID-RuntimeSpirv-apiVersion-07955': 10, 'VUID-VkShaderModuleCreateInfo-pCode-08740': 10, 'VUID-VkImageMemoryBarrier2-oldLayout-01197': 10}
+18643: sprite_ps.shader_c MainVs (9a8adb24) requires Float16; real FP32 source recompilation needed
+12108: downsample_cs.shader_c MainCs (452febe3) requires Float16; real FP32 source recompilation needed
+9081: depth_only.shader_c MainVs (683e0444) requires Float16; real FP32 source recompilation needed
+56: downsample_cs.shader_c MainCs (68336af3) requires Float16; real FP32 source recompilation needed
+1: VertexColor MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Terrain MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: TerrainPreview MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: WaterSimple MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Fur MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Foliage MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Blendable MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Glass MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: CitizenEye MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Skin MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: StaticOverlay MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Standard MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Eyeball MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: Water MainVsGpuDriven requires Float16; real FP32 source recompilation needed
+1: sprite_ps.shader_c MainVs (a71843a8) requires Float16; real FP32 source recompilation needed
+1: framecopy_mips_cs.shader_c MainCs (d814c409) requires Float16; real FP32 source recompilation needed
+1: framecopy_tail_cs.shader_c MainCs (740a6063) requires Float16; real FP32 source recompilation needed
+1: PhysgunScreen MainVsGpuDriven requires Float16; real FP32 source recompilation needed

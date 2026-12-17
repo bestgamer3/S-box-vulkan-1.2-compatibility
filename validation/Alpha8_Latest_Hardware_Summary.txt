@@ -1,0 +1,9 @@
+User-provided Alpha 8 logs, 2026-12-17, summarized (local paths omitted).
+- Build succeeded with 0 errors/0 warnings; 4,286 API entries, none missing.
+- Legacy cache behavior and both SPIR-V legalization fixtures passed.
+- GT 750M Vulkan 1.2.175 driver 475.14; shaderFloat16 false; scalarBlockLayout true.
+- Game mode facepunch.sandbox loaded successfully. Steam web auth ticket retrieval failed; offline mode logged; Steam lobby creation failed.
+- 7,080 accepted presents observed in renderer trace; validation counter reached 56.
+- Push-constant, storage-image, render-pass sync and capture-layer semaphore errors observed.
+- Game closed normally and renderer restored. User reports fixed camera/cannot move.
+- Lobby failure aligns with host teardown/player spawn race documented in public engine source; not proof of missing player.

@@ -1,0 +1,20 @@
+PASS: main launcher selects native mode
+PASS: separate copy fallback maintained
+PASS: Steam root/manifest guard
+PASS: native preflight and direct game path
+PASS: robocopy restricted to test-copy setup
+PASS: exclusive lock and release
+PASS: journal written before game writes
+PASS: stock backup hashes checked
+PASS: update guards before restoration
+PASS: race handling and archive flow
+PASS: Windows fixture required before actual game writes
+PASS: automatic and manual restoration
+PASS: version report documented
+PASS: GitHub docs, ignore rules and license
+PASS: source-only package; no stock binaries/raw logs
+PASS: source identical to Alpha 10
+PASS: game identical to Alpha 10
+PASS: tools identical to Alpha 10
+PASS: exact game hash guard retained
+NOT TESTED HERE: Windows PowerShell fixture, native game install/restore, hardware performance or Steam update race.

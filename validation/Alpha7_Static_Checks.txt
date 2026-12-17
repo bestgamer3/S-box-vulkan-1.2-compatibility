@@ -1,0 +1,13 @@
+PASS: scalar half conversion pattern checks include integer widths
+PASS: standard GLSL extended pack/unpack opcodes used
+PASS: validator and remaining Float16 gate before accepting rewritten SPIR-V
+PASS: distinct module hash and Lazy cache
+PASS: unsupported modules still rejected; no fake feature
+PASS: driver gets replacement instead of original if successful
+PASS: CPU path flags wired
+PASS: real fixture goes through compiled legalizer before copy
+PASS: cache compatibility guard kept
+PASS: fixture contains both native conversions
+PASS: previous hardware log evidence summary included
+PASS: project XML parsed
+LIMIT: static checks only; Windows compilation, fixture and in-game validation not executed here.

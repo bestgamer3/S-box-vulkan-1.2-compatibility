@@ -1,0 +1,20 @@
+Alpha 3 user-provided log excerpt, normalized to UTF-8. Not an Alpha 4 test.
+Build succeeded.
+    0 Warning(s)
+    0 Error(s)
+Time Elapsed 00:00:11.23
+BUILD RESULT: PASS
+s&box Kepler Alpha 3 - actual Borealis.Vulkan headless compute probe
+2026-12-17T09:03:52.7470437Z
+Adapter: NVIDIA GeForce GT 750M (Vulkan 1.2.175)
+PCI: 10DE:0FE4, API 1.2.175
+Validation layer: True; bindless storage: 4096
+BOREALIS DEVICE INITIALIZATION: PASS
+BOREALIS COMPUTE PIPELINE: PASS
+Bindless storage slot: 1
+BOREALIS DISPATCH AND WAIT: PASS
+Pixel mismatches: 0/4096
+First pixel RGBA: 0,255,255,255
+Validation errors: 0
+ALPHA 3 OVERALL: PASS
+Probe process exit code: 0

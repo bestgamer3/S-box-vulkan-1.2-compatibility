@@ -1,0 +1,7 @@
+Alpha 11 Native Edition (experimental)
+- Session-based renderer installation in real Steam game folder; no duplicate full game.
+- Exact version checks, verified stock backups, guarded restoration, exclusive launcher lock.
+- Native update/conflict reporting and recovery/archive launchers.
+- Alpha 10 renderer source unchanged, presets, diagnostic and offline options retained.
+- Separate test-copy fallback and GitHub-ready source documentation.
+- Tester reports successful native installation checks and working gameplay; independent hardware and interrupted-session/update-conflict testing remain pending.

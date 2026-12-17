@@ -1,0 +1,142 @@
+--- Alpha6/source/engine/Borealis.Vulkan/PipelineCacheFile.cs	2026-12-17 00:20:25.000000000 +0100
++++ Alpha6b/source/engine/Borealis.Vulkan/PipelineCacheFile.cs	2026-12-17 10:28:52.531043795 +0100
+@@ -21,10 +21,16 @@
+ 	public static string PathFor( string folder, uint vendor, uint device, uint driver, ReadOnlySpan<byte> uuid ) => Path.Combine( folder, $"{vendor:x4}-{device:x4}-{driver:x8}-{Convert.ToHexStringLower( uuid )}.bin" );
+ 
+ 	/// <summary>The cache data saved at <paramref name="path"/>, or null when there's none or it's damaged.</summary>
+-	public static byte[] Load( string path )
++	public static byte[] Load( string path ) => Load( path, out _ );
++
++	/// <summary>
++	/// Binary-compatible overload for the original s&amp;box assembly. Reads generation zero,
++	/// returns a copy of the validated payload or null, and reports damage through <paramref name="problem"/>.
++	/// </summary>
++	public static byte[] Load( string path, out string problem )
+ 	{
+ 		byte[] data = null;
+-		Load( path, payload => data = payload.ToArray(), out _ );
++		Load( path, payload => data = payload.ToArray(), out problem, generation: 0 );
+ 		return data;
+ 	}
+ 
+@@ -81,6 +87,12 @@
+ 		return false;
+ 	}
+ 
++	/// <summary>
++	/// Binary-compatible overload for the original s&amp;box assembly. Saves generation zero with
++	/// the current checksum and atomic replacement behavior.
++	/// </summary>
++	public static bool Save( string path, ReadOnlySpan<byte> data ) => Save( path, data, generation: 0 );
++
+ 	/// <summary>Write <paramref name="data"/> to <paramref name="path"/> through a temporary file; false if it couldn't.</summary>
+ 	public static bool Save( string path, ReadOnlySpan<byte> data, int generation = 0 )
+ 	{
+--- Alpha6/tools/ApiCheck/Program.cs	2026-12-17 10:22:30.456023806 +0100
++++ Alpha6b/tools/ApiCheck/Program.cs	2026-12-17 10:28:52.531228872 +0100
+@@ -12,7 +12,9 @@
+     Console.WriteLine($"Original API entries: {old.Surface.Count}; missing: {missing.Length}");
+     foreach (var m in missing) Console.WriteLine("MISSING: " + m);
+     Console.WriteLine(missing.Length == 0 ? "API COMPATIBILITY CHECK: PASS (metadata signatures only)" : "API COMPATIBILITY CHECK: FAIL");
+-    return missing.Length == 0 ? 0 : 1;
++    if (missing.Length != 0) return 1;
++    TestCacheOverloads(args[1]);
++    return 0;
+ }
+ catch (Exception e) { Console.WriteLine(e); return 1; }
+ 
+@@ -42,3 +44,52 @@
+     }
+     finally { context.Unload(); }
+ }
++
++
++// Exercise the exact overloads in the built DLL, not a duplicate implementation.
++static void TestCacheOverloads(string path)
++{
++    var context = new AssemblyLoadContext(Guid.NewGuid().ToString(), isCollectible: true);
++    var folder = Path.Combine(Path.GetTempPath(), "SboxKeplerAlpha6b-" + Guid.NewGuid().ToString("N"));
++    try
++    {
++        var assembly = context.LoadFromAssemblyPath(Path.GetFullPath(path));
++        var type = assembly.GetType("Borealis.Vulkan.PipelineCacheFile", throwOnError: true)!;
++        const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
++        var save = type.GetMethod("Save", flags, null, new[] { typeof(string), typeof(ReadOnlySpan<byte>) }, null)!
++            .CreateDelegate<LegacySave>();
++        var load = type.GetMethod("Load", flags, null, new[] { typeof(string), typeof(string).MakeByRefType() }, null)!
++            .CreateDelegate<LegacyLoad>();
++        var generatedSave = type.GetMethod("Save", flags, null, new[] { typeof(string), typeof(ReadOnlySpan<byte>), typeof(int) }, null)!
++            .CreateDelegate<GeneratedSave>();
++        Directory.CreateDirectory(folder);
++        var file = Path.Combine(folder, "cache.bin");
++        byte[] payload = [0x10, 0xDE, 0x0F, 0xE4, 1, 2, 3, 4, 5, 6, 7];
++        Require(load(file, out var missing) is null && missing is null, "missing file is cache miss");
++        Require(save(file, payload), "two-argument Save");
++        Require(load(file, out var problem) is { } read && read.AsSpan().SequenceEqual(payload) && problem is null, "two-argument Load roundtrip");
++        Require(!save(file, ReadOnlySpan<byte>.Empty), "empty payload rejected");
++        Require(load(file, out _) is { } kept && kept.AsSpan().SequenceEqual(payload), "failed save preserves cache");
++        Require(generatedSave(file, payload, 42), "generation-aware Save");
++        Require(load(file, out var generation) is null && generation is null, "generation mismatch is cache miss");
++        Require(save(file, payload), "legacy Save overwrites with generation zero");
++        var bytes = File.ReadAllBytes(file);
++        bytes[^1] ^= 0xff;
++        File.WriteAllBytes(file, bytes);
++        Require(load(file, out var damaged) is null && damaged == "checksum mismatch", "checksum corruption reported");
++        Console.WriteLine("PIPELINE CACHE LEGACY OVERLOAD BEHAVIOR: PASS");
++    }
++    finally
++    {
++        context.Unload();
++        if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
++    }
++}
++static void Require(bool condition, string label)
++{
++    if (!condition) throw new InvalidOperationException("CACHE TEST FAILED: " + label);
++    Console.WriteLine("CACHE TEST PASS: " + label);
++}
++delegate bool LegacySave(string path, ReadOnlySpan<byte> data);
++delegate byte[] LegacyLoad(string path, out string problem);
++delegate bool GeneratedSave(string path, ReadOnlySpan<byte> data, int generation);
+--- Alpha6/Test-Sbox.ps1	2026-12-17 10:23:40.045461950 +0100
++++ Alpha6b/Test-Sbox.ps1	2026-12-17 10:28:52.531348382 +0100
+@@ -1,9 +1,9 @@
+ ﻿param([string]$GameRoot,[string]$TestRoot,[switch]$NoSyncValidation,[switch]$BuildOnly)
+ $ErrorActionPreference='Stop'
+ Set-Location -LiteralPath $PSScriptRoot
+-$log=Join-Path $PSScriptRoot 'Kepler_Alpha6.txt'
+-$rendererLog=Join-Path $PSScriptRoot 'Kepler_Alpha6_Renderer.txt'
+-Set-Content -LiteralPath $log -Encoding UTF8 -Value "Alpha 6 actual s&box integration test - $(Get-Date -Format o)"
++$log=Join-Path $PSScriptRoot 'Kepler_Alpha6b.txt'
++$rendererLog=Join-Path $PSScriptRoot 'Kepler_Alpha6b_Renderer.txt'
++Set-Content -LiteralPath $log -Encoding UTF8 -Value "Alpha 6b actual s&box integration test - $(Get-Date -Format o)"
+ Remove-Item -LiteralPath $rendererLog -ErrorAction SilentlyContinue
+ function Log($message) { Add-Content -LiteralPath $log -Encoding UTF8 -Value "$message"; Write-Host "$message" }
+ function Invoke-Tool($exe,[string[]]$arguments) {
+@@ -39,7 +39,7 @@
+     $dotnet=(Get-Command dotnet -ErrorAction Stop).Source
+     $rc=Invoke-Tool $dotnet @('--list-sdks')
+     if ($rc -ne 0) { throw 'dotnet failed' }
+-    $output=Join-Path $PSScriptRoot 'build-alpha6'
++    $output=Join-Path $PSScriptRoot 'build-alpha6b'
+     $project=Join-Path $PSScriptRoot 'source\engine\Borealis.Vulkan\Borealis.Vulkan.csproj'
+     $rc=Invoke-Tool $dotnet @('build',$project,'-c','Release','-o',$output,'--nologo')
+     if ($rc -ne 0) { throw "Renderer compilation failed: $rc" }
+@@ -54,7 +54,7 @@
+     Verify-Game $GameRoot
+     $api=Join-Path $PSScriptRoot 'tools\ApiCheck\ApiCheck.csproj'
+     $rc=Invoke-Tool $dotnet @('run','--project',$api,'-c','Release','--',(Join-Path $GameRoot 'bin\managed\Borealis.Vulkan.dll'),$patched)
+-    if ($rc -ne 0) { throw 'Assembly API check failed. No patch applied.' }
++    if ($rc -ne 0) { throw 'Assembly API or pipeline-cache check failed. No patch applied.' }
+     if (!$TestRoot) {
+         $default=Join-Path (Split-Path -Parent $GameRoot) 'sbox-kepler-alpha6'
+         $answer=Read-Host "Test copy folder (Enter for $default; requires space for the full game)"
+@@ -89,7 +89,7 @@
+     Move-Item -LiteralPath $r2r -Destination $r2rBackup
+     Copy-Item -LiteralPath $patched -Destination $patchTarget -Force
+     Log 'PATCH APPLIED TO TEST COPY ONLY; stock R2R renderer disabled.'
+-    Set-Content -LiteralPath $rendererLog -Encoding UTF8 -Value 'Alpha 6 renderer runtime trace'
++    Set-Content -LiteralPath $rendererLog -Encoding UTF8 -Value 'Alpha 6b renderer runtime trace'
+     $env:SBOX_KEPLER_ALPHA6='1'
+     $env:SBOX_KEPLER_LOG=$rendererLog
+     $env:DOTNET_ReadyToRun='0'

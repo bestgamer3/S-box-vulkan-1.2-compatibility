@@ -1,0 +1,13 @@
+PASS: project XML files parse
+PASS: explicit opt-in and exact target
+PASS: legacy device excludes mesh/library flags
+PASS: classic scopes split dynamic flags
+PASS: variable attachment renderpass and framebuffer
+PASS: actual format and sample passed to compatibility pass
+PASS: shader capability and version guards
+PASS: present trace
+PASS: two-argument original constructor retained
+PASS: copy and hash/restore guard present
+PASS: original executable and assembly hashes present
+PASS: actual Alpha 5 log demonstrates 120 accepted presents and zero validation errors
+LIMIT: These are textual/project-integrity checks, not a C# compilation or Windows/Vulkan validation run.

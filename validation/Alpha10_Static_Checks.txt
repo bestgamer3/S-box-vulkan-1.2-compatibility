@@ -1,0 +1,16 @@
+PASS: validation flags only in diagnostic branch
+PASS: isolated opt-in cache and stock cache blocked
+PASS: cache size limits for save/load
+PASS: separate cache generation
+PASS: present intervals and memory telemetry
+PASS: performance report extracted
+PASS: Performance preset defined
+PASS: Balanced preset defined
+PASS: Quality preset defined
+PASS: both video files backed up and restored
+PASS: Windows video fixture required before preset writes
+PASS: offline launch retained
+PASS: only three renderer source files changed; shader and geometry code untouched
+PASS: Alpha 9 host patch unchanged
+PASS: version guard unchanged
+NOT TESTED HERE: Windows PowerShell, .NET compilation, runtime, device cache acceptance, FSR1 support, FPS.

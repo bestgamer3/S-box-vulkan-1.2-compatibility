@@ -1,0 +1,12 @@
+PASS: START_SBOX_KEPLER_OFFLINE.cmd explicitly opts in
+PASS: START_SBOX_KEPLER_OFFLINE_CPU.cmd explicitly opts in
+PASS: START_SBOX_KEPLER.cmd retains stock engine mode
+PASS: START_SBOX_KEPLER_CPU.cmd retains stock engine mode
+PASS: Sandbox identity and explicit process-local guard
+PASS: stock call retained, local success branch
+PASS: strict patch refusal checks present
+PASS: patch before game launch
+PASS: normal and manual restoration paths
+PASS: source unchanged from Alpha 8 release
+PASS: game unchanged from Alpha 8 release
+NOT TESTED: .NET build, Cecil rewrite, Windows launch, offline player spawn, hardware Vulkan.

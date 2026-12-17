@@ -1,0 +1,96 @@
+diff -ru Alpha6b/source/engine/Borealis.Vulkan/Device.KeplerGame.cs Alpha7/source/engine/Borealis.Vulkan/Device.KeplerGame.cs
+--- Alpha6b/source/engine/Borealis.Vulkan/Device.KeplerGame.cs	2026-12-17 10:21:23.835325898 +0100
++++ Alpha7/source/engine/Borealis.Vulkan/Device.KeplerGame.cs	2026-12-17 10:43:08.307507807 +0100
+@@ -1,5 +1,8 @@
+ using System.Runtime.InteropServices;
+ using System.Threading;
++using System.Collections.Concurrent;
++using System.Security.Cryptography;
++using System.IO;
+ 
+ namespace Borealis.Vulkan;
+ 
+@@ -34,27 +37,53 @@
+         if (n <= 20) KeplerLog($"GRAPHICS PIPELINE #{n}: {name}");
+     }
+ 
+-    void CheckKeplerShader(ReadOnlySpan<byte> spirv, string name)
++    readonly ConcurrentDictionary<string, Lazy<byte[]>> keplerShaderResults = new();
++    readonly ConcurrentDictionary<string, byte> keplerStorageWarnings = new();
++
++    byte[] PrepareKeplerShader(ReadOnlySpan<byte> spirv, string name)
+     {
+-        if (!KeplerGameMode) return;
++        if (!KeplerGameMode) return null;
+         var words = MemoryMarshal.Cast<byte, uint>(spirv);
+         if (words[1] > 0x00010500)
+-        {
+-            KeplerLog($"SHADER BLOCKED: {name} SPIR-V version 0x{words[1]:X8} exceeds 1.5");
+             throw new NotSupportedException($"Kepler: shader {name} requires SPIR-V newer than 1.5");
+-        }
+-        for (int i = 5; i < words.Length;)
++        byte[] replacement = null;
++        if (!KeplerFloat16 && KeplerShaderCompat.HasCapability(spirv, 9))
+         {
+-            int length = (int)(words[i] >> 16);
+-            if (length == 0 || length > words.Length - i) throw new ArgumentException("Malformed SPIR-V instruction");
+-            if ((words[i] & 0xffff) == 17 && length >= 2 && words[i+1] == 9 && !KeplerFloat16)
++            string key = Convert.ToHexString(SHA256.HashData(spirv));
++            if (!keplerShaderResults.TryGetValue(key, out var lazy))
+             {
+-                KeplerLog($"SHADER BLOCKED: {name} requires Float16; real FP32 source recompilation needed");
+-                throw new NotSupportedException($"Kepler: shader {name} needs unsupported Float16");
++                byte[] copy = spirv.ToArray();
++                lazy = keplerShaderResults.GetOrAdd(key, new Lazy<byte[]>(() =>
++                {
++                    try
++                    {
++                        var directory = Environment.GetEnvironmentVariable("SBOX_KEPLER_SHADER_DUMPS");
++                        if (string.IsNullOrEmpty(directory))
++                        {
++                            KeplerLog($"SHADER BLOCKED: {name}; no shader diagnostic directory configured");
++                            return null;
++                        }
++                        KeplerLog($"FP16 LEGALIZE BEGIN: {name}; key={key}");
++                        var result = KeplerShaderCompat.Legalize(copy, directory, key, line => KeplerLog($"{name}: {line}"));
++                        KeplerLog(result is null ? $"SHADER BLOCKED: {name}; unmatched/unsupported Float16 remains; key={key}" : $"FP16 LEGALIZED: {name}; key={key}");
++                        return result;
++                    }
++                    catch (Exception e)
++                    {
++                        KeplerLog($"FP16 LEGALIZATION FAILED: {name}; {e.Message}");
++                        return null;
++                    }
++                }, LazyThreadSafetyMode.ExecutionAndPublication));
+             }
+-            i += length;
++            replacement = lazy.Value;
++            if (replacement is null)
++                throw new NotSupportedException($"Kepler: shader {name} needs unsupported Float16; see first diagnostic for {key}");
+         }
++        ReadOnlySpan<byte> actual = replacement is null ? spirv : replacement;
++        if (KeplerShaderCompat.HasCapability(actual, 55) && keplerStorageWarnings.TryAdd(name ?? "(unnamed)", 0))
++            KeplerLog($"STORAGE IMAGE READ WITHOUT FORMAT: {name}; separate device feature compatibility issue");
+         int n = Interlocked.Increment(ref keplerShaderCount);
+         if (n <= 20) KeplerLog($"SHADER #{n}: {name}, SPIR-V 0x{words[1]:X8}");
++        return replacement;
+     }
+ }
+Only in Alpha7/source/engine/Borealis.Vulkan: Device.KeplerShaderCompat.cs
+diff -ru Alpha6b/source/engine/Borealis.Vulkan/Device.Resources.cs Alpha7/source/engine/Borealis.Vulkan/Device.Resources.cs
+--- Alpha6b/source/engine/Borealis.Vulkan/Device.Resources.cs	2026-12-17 10:20:47.548906043 +0100
++++ Alpha7/source/engine/Borealis.Vulkan/Device.Resources.cs	2026-12-17 10:43:08.308345753 +0100
+@@ -1068,7 +1068,12 @@
+ 		if ( spirv.Length < 20 || spirv.Length % 4 != 0 || MemoryMarshal.Read<uint>( spirv ) != 0x07230203 )
+ 			throw new ArgumentException( $"Shader {name} isn't SPIR-V" );
+ 
+-		CheckKeplerShader(spirv, name);
++		var legacySpirv = PrepareKeplerShader(spirv, name);
++		if (legacySpirv is not null)
++		{
++			spirv = legacySpirv;
++			immutable = legacySpirv;
++		}
+ 		var hash = pipelineLibraries ? SpirvHash( spirv ) : 0;
+ 		var module = AcquireShaderModule( hash, spirv, name );
+ 		aftermath?.AddShader( spirv, name );

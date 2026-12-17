@@ -1,0 +1,25 @@
+# Local tool outputs / game-related content (never commit)
+build*/
+**/bin/
+**/obj/
+**/.vs/
+**/.idea/
+*.user
+*.suo
+*.dll
+*.exe
+*.pdb
+*.spv
+*.zip
+*.log
+Kepler_Alpha*.txt
+GameLogs_*/
+ShaderDumps_*/
+PipelineCache_*/
+.kepler-*/
+.kepler-*.lock
+*.alpha6-original
+*.alpha9-original
+# Python
+__pycache__/
+*.pyc

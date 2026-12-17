@@ -1,0 +1,11 @@
+{
+  "engine/Borealis.Vulkan/Device.Resources.cs": "56515b846d611a9229fa9614d727fbcc796cd458c7854976742ac0e4a46248c7",
+  "engine/Borealis.Vulkan/Device.cs": "75e5177fd436f9aea6e48765dd13ce6924409d4f06f65a38a4f130895e97f458",
+  "engine/Borealis.Vulkan/DeviceOptions.cs": "4f29175c1eadd4bec4e7a9bec3cb7320734f45f7ea26ec04dd819a86c85705fa",
+  "engine/Borealis.Vulkan/SwapChain.cs": "609135820c15010b7628e669ca70e161034561564cfedf5792af3aa1cd3efd87",
+  "engine/Launcher/KeplerProbe/CubeScene.cs": null,
+  "engine/Launcher/KeplerProbe/KeplerCube.hlsl": null,
+  "engine/Launcher/KeplerProbe/Program.cs": "8c8112c09c60e96aaffd591df8269b56851c895a3167f7983d698dc47ce94559",
+  "engine/Launcher/KeplerProbe/Win32Window.cs": null,
+  "engine/Launcher/KeplerProbe/WindowProbe.cs": null
+}
